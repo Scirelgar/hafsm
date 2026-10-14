@@ -64,7 +64,7 @@ wheels = [
 ]
 
 [[package]]
-name = "python-with-ci"
+name = "qosmic"
 version = "0.1.0"
 source = { virtual = "." }
 
