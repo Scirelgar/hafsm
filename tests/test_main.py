@@ -2,7 +2,7 @@
 
 import pytest
 
-from main import sum
+from qosmic.main import sum
 
 
 class TestSum:
