@@ -13,6 +13,17 @@ Il est conçu pour être utilisé dans un environnement de développement Python
 
 ## Première configuration
 
+### Installation avec pip
+
+Python 3.14 ou une version plus récente est requis. Depuis la racine du dépôt, dans un environnement virtuel activé :
+
+```bash
+pip install .
+qosmic
+```
+
+La commande `qosmic` est ensuite disponible depuis n'importe quel répertoire dans cet environnement virtuel.
+
 > [!IMPORTANT]
 > Ce projet est prévu pour `uv`. Utilisez `uv sync` pour installer les dépendances et `uv run` pour exécuter les commandes du projet.
 

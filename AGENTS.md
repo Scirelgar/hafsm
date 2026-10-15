@@ -28,3 +28,9 @@ Use pytest with files named `test_*.py`, functions named `test_*`, and optional 
 ## Commit & Pull Request Guidelines
 
 Git history currently contains only `Initial commit`, so no established commit convention exists. Use short, imperative subjects describing one focused change. Pull requests should explain the change, link relevant issues, and report validation commands and results. Update documentation when behavior or setup changes, and ensure applicable CI checks pass before merging.
+
+## Resources
+
+[typer](https://typer.tiangolo.com/) - CLI framework used for argument parsing, help, and validation.
+[typer testing](https://typer.tiangolo.com/tutorial/testing/) - testing guide for Typer applications.
+[pytest](https://docs.pytest.org/en/stable/) - testing framework for Python.
