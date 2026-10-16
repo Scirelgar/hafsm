@@ -1,10 +1,23 @@
+[build-system]
+requires = ["setuptools>=80", "setuptools-scm[simple]>=9.2"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "qosmic"
-version = "0.1.0"
+dynamic = ["version"]
 description = "CLI tool to automate functional size measurement process for hybrid quantum-classical software systems."
 readme = "README.md"
 requires-python = ">=3.14"
-dependencies = []
+dependencies = ["typer"]
+
+[project.scripts]
+qosmic = "qosmic.cli:app"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
 
 [dependency-groups]
 dev = ["pytest>=9.0.3", "ruff>=0.15.13"]
