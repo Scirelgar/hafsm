@@ -6,9 +6,26 @@ It is designed for use in a modern Python development environment and to acceler
 > [!IMPORTANT]
 > This project is intended for `uv`. Use `uv sync` to install dependencies and `uv run` to execute project commands.
 
+## Functional Process Identification (CLI)
+
+Use `fpid` with one or more paths to Python files or directories. The paths together define the selected scope; at least one path is required.
+
+```shell
+uv run qosmic fpid application/
+uv run qosmic fpid src/app.py scripts/
+uv run qosmic fpid "path with spaces/app.py"
+uv run qosmic fpid --help
+```
+
+The command prints the mapping rule, selected-file count, confirmed functional-process (FP) count, and unresolved-call count. Its inventory lists process names, classifications, and definition locations, with evidence locations and an unverified callable-type notice for external services. Unresolved calls are listed with their locations and reasons and are excluded from the FP count.
+
+Locations use `path:line:column`, with one-based lines and zero-based UTF-8 byte columns. Syntax-error diagnostics retain Python's one-based positions.
+
+A successful analysis exits with code `0`, including when there are no FPs or some calls remain unresolved. Analysis failures print structured issue diagnostics to stderr and exit with code `1`, without a partial inventory. Omitting the required paths is a usage error and exits with code `2`.
+
 ## Functional Process Identification (Python API)
 
-The first feature is available as a Python API. The CLI retains its current behavior.
+The same analysis is available as a Python API.
 The analysis uses only the Python abstract syntax tree (`ast`): it does not execute any scripts, import any dependencies of the software being measured, or install any quantum framework.
 
 ```python
