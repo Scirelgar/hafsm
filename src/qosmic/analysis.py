@@ -17,6 +17,11 @@ from qosmic.models import (
 )
 
 _BUILTIN_CALLABLES = {name for name, value in vars(builtins).items() if callable(value)}
+# Reviewed constructor provenance, not a claim that external members are verified.
+# https://quantum.cloud.ibm.com/docs/en/api/qiskit/qiskit.circuit.QuantumCircuit
+_EXTERNAL_CONSTRUCTORS = frozenset(
+    {"qiskit.QuantumCircuit", "qiskit.circuit.QuantumCircuit"}
+)
 
 
 @dataclass(eq=False)
@@ -30,8 +35,25 @@ class _Scope:
     )
     declarations: set[str] = field(default_factory=set)
     nonlocals: set[str] = field(default_factory=set)
-    imported_modules: set[str] = field(default_factory=set)
+    imported_modules: dict[str, list[_Binding]] = field(
+        default_factory=lambda: defaultdict(list)
+    )
     wildcard_import: bool = False
+    node: ast.AST | None = None
+
+
+@dataclass(frozen=True)
+class _Origin:
+    scope: _Scope
+    node: ast.AST
+    unconditional: bool
+
+
+@dataclass(frozen=True)
+class _Use:
+    scope: _Scope
+    node: ast.expr
+    inference: bool = False
 
 
 @dataclass(frozen=True)
@@ -41,6 +63,9 @@ class _Binding:
     scope: _Scope | None = None
     level: int = 0
     module: str = ""
+    value: ast.Call | None = None
+    # Locations must not change equality/deduplication of repeated imports.
+    origin: _Origin | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -65,6 +90,18 @@ class _Collector(ast.NodeVisitor):
         self.processes: dict[str, FunctionalProcess] = {}
         self.calls: list[_Call] = []
         self.receivers: list[tuple[_Scope, str, _Scope, list[ast.expr]]] = []
+        self.nodes: list[ast.AST] = []
+
+    def visit(self, node: ast.AST) -> None:
+        self.nodes.append(node)
+        try:
+            super().visit(node)
+        finally:
+            self.nodes.pop()
+
+    def visit_Module(self, node: ast.Module) -> None:
+        self.module.node = node
+        self.generic_visit(node)
 
     def invalidate_enclosing_writes(self) -> None:
         for scope in self.scopes:
@@ -86,11 +123,16 @@ class _Collector(ast.NodeVisitor):
                     )
 
     def _bind(self, name: str, binding: _Binding) -> None:
-        self.scope.bindings[name].append(binding)
+        origin = _Origin(
+            self.scope,
+            self.nodes[-1],
+            len(self.nodes) > 1 and self.nodes[-2] is self.scope.node,
+        )
+        self.scope.bindings[name].append(replace(binding, origin=origin))
 
-    def _child_scope(self, name: str, kind: str) -> _Scope:
+    def _child_scope(self, name: str, kind: str, node: ast.AST) -> _Scope:
         qualified = name if self.scope.kind == "module" else f"{self.scope.name}.{name}"
-        child = _Scope(self.scope.path, qualified, kind, self.scope)
+        child = _Scope(self.scope.path, qualified, kind, self.scope, node=node)
         self.scopes.append(child)
         return child
 
@@ -141,7 +183,7 @@ class _Collector(ast.NodeVisitor):
     def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         self._decorators(node.decorator_list)
         self._defaults(node.args)
-        child = self._child_scope(node.name, "function")
+        child = self._child_scope(node.name, "function", node)
         location = _location(self.scope.path, node)
         identity = f"implemented:{location.path}:{location.line}:{location.column}"
         self.processes[identity] = FunctionalProcess(
@@ -166,7 +208,7 @@ class _Collector(ast.NodeVisitor):
         self._decorators(node.decorator_list)
         for expression in [*node.bases, *(item.value for item in node.keywords)]:
             self.visit(expression)
-        child = self._child_scope(node.name, "class")
+        child = self._child_scope(node.name, "class", node)
         self._bind(node.name, _Binding("class", scope=child))
         enclosing, self.scope = self.scope, child
         for statement in node.body:
@@ -176,7 +218,7 @@ class _Collector(ast.NodeVisitor):
     def visit_Lambda(self, node: ast.Lambda) -> None:
         self._defaults(node.args)
         child = self._child_scope(
-            f"<lambda@{node.lineno}:{node.col_offset}>", "function"
+            f"<lambda@{node.lineno}:{node.col_offset}>", "function", node
         )
         enclosing, self.scope = self.scope, child
         self._parameters(node.args)
@@ -190,10 +232,12 @@ class _Collector(ast.NodeVisitor):
 
     def visit_Import(self, node: ast.Import) -> None:
         for alias in node.names:
-            self.scope.imported_modules.add(alias.name)
             name = alias.asname or alias.name.split(".")[0]
             target = alias.name if alias.asname else name
             self._bind(name, _Binding("import", target, self.scope))
+            self.scope.imported_modules[alias.name].append(
+                self.scope.bindings[name][-1]
+            )
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
         for alias in node.names:
@@ -214,10 +258,29 @@ class _Collector(ast.NodeVisitor):
                 node.id, _Binding("unknown", "Assignment or deletion obscures target")
             )
 
+    def _assignment(self, target: ast.expr, value: ast.expr | None) -> None:
+        if (
+            isinstance(target, ast.Name)
+            and isinstance(value, ast.Call)
+            and self.scope.kind in {"module", "function"}
+            and self.nodes[-2] is self.scope.node
+        ):
+            self._bind(
+                target.id, _Binding("construction", scope=self.scope, value=value)
+            )
+        else:
+            self.visit(target)
+        if value is not None:
+            self.visit(value)
+
+    def visit_Assign(self, node: ast.Assign) -> None:
+        if len(node.targets) == 1:
+            self._assignment(node.targets[0], node.value)
+        else:
+            self.generic_visit(node)
+
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
-        self.visit(node.target)
-        if node.value is not None:
-            self.visit(node.value)
+        self._assignment(node.target, node.value)
 
     def visit_TypeAlias(self, node: ast.TypeAlias) -> None:
         # Alias values and type parameters are lazy annotation expressions.
@@ -266,7 +329,7 @@ class _Collector(ast.NodeVisitor):
     ) -> None:
         self.visit(node.generators[0].iter)
         child = self._child_scope(
-            f"<comprehension@{node.lineno}:{node.col_offset}>", "comprehension"
+            f"<comprehension@{node.lineno}:{node.col_offset}>", "comprehension", node
         )
         enclosing, self.scope = self.scope, child
         for index, generator in enumerate(node.generators):
@@ -304,7 +367,7 @@ class _Resolver:
                 parts.insert(0, parent.name)
                 self.index[".".join(parts)].append(module)
 
-    def _lookup(self, scope: _Scope, name: str) -> _Binding:
+    def _lookup(self, scope: _Scope, name: str, use: _Use | None = None) -> _Binding:
         current = scope
         while current is not None:
             if name in current.declarations:
@@ -315,7 +378,7 @@ class _Resolver:
                 return _Binding(
                     "unknown", "Wildcard import may supply or shadow this name"
                 )
-            bindings = self._bindings(current, name)
+            bindings = self._bindings(current, name, use)
             if len(bindings) > 1:
                 return _Binding("unknown", "Name has multiple bindings")
             if bindings:
@@ -327,23 +390,50 @@ class _Resolver:
             return _Binding("builtin", name)
         return _Binding("unknown", "No unambiguous source binding")
 
-    def _bindings(self, scope: _Scope, name: str) -> list[_Binding]:
+    def _available(self, binding: _Binding, use: _Use) -> bool:
+        origin = binding.origin
+        if origin is None:
+            return True
+        if not origin.unconditional:
+            return False
+        current, boundary = use.scope, use.node
+        while current is not origin.scope:
+            if current.parent is None:
+                # A selected module reached through an import has its own positions.
+                return True
+            boundary = current.node
+            current = current.parent
+        return (origin.node.end_lineno, origin.node.end_col_offset) <= (
+            boundary.lineno,
+            boundary.col_offset,
+        )
+
+    def _bindings(
+        self, scope: _Scope, name: str, use: _Use | None = None
+    ) -> list[_Binding]:
         bindings = []
         for binding in scope.bindings.get(name, []):
             if binding.kind != "import" or binding not in bindings:
                 bindings.append(binding)
+            elif use is not None and use.inference and self._available(binding, use):
+                # Prefer an unconditional, preceding occurrence of the same import.
+                bindings[bindings.index(binding)] = binding
         return bindings
 
-    def _member(self, scope: _Scope, name: str) -> _Binding:
+    def _member(self, scope: _Scope, name: str, use: _Use | None = None) -> _Binding:
         if scope.wildcard_import:
             return _Binding("unknown", "Wildcard import may supply or shadow this name")
-        bindings = self._bindings(scope, name)
+        bindings = self._bindings(scope, name, use)
         if name in scope.declarations or len(bindings) != 1:
             return _Binding("unknown", "Member is absent or has ambiguous bindings")
         return bindings[0]
 
     def _import(
-        self, binding: _Binding, attributes: list[str], seen: frozenset
+        self,
+        binding: _Binding,
+        attributes: list[str],
+        seen: frozenset,
+        use: _Use | None = None,
     ) -> _Binding:
         parts = binding.target.split(".") + attributes
         if binding.level:
@@ -369,7 +459,7 @@ class _Resolver:
                         and not matches[0].wildcard_import
                     ):
                         break
-                    return self._module_target(matches, parts[length:], seen)
+                    return self._module_target(matches, parts[length:], seen, use)
             package = []
             directory = binding.scope.path.parent
             while directory / "__init__.py" in self.modules:
@@ -383,9 +473,16 @@ class _Resolver:
             normalized = ".".join(package + binding.target.split("."))
             module = ".".join(package + ([binding.module] if binding.module else []))
             return self._import(
-                _Binding("import", normalized, binding.scope, module=module),
+                _Binding(
+                    "import",
+                    normalized,
+                    binding.scope,
+                    module=module,
+                    origin=binding.origin,
+                ),
                 attributes,
                 seen,
+                use,
             )
         if parts[0] == "builtins" and len(parts) == 2:
             if parts[1] in _BUILTIN_CALLABLES:
@@ -401,34 +498,114 @@ class _Resolver:
                     and not matches[0].wildcard_import
                 ):
                     prefix = ".".join(parts[: length + 1])
-                    imported = binding.scope.imported_modules | {binding.module}
+                    imported = {
+                        name
+                        for name, bindings in binding.scope.imported_modules.items()
+                        if use is None
+                        or not use.inference
+                        or any(self._available(item, use) for item in bindings)
+                    } | {binding.module}
                     if any(
                         name == prefix or name.startswith(prefix + ".")
                         for name in imported
                     ):
                         return _Binding("external", ".".join(parts))
-                return self._module_target(matches, parts[length:], seen)
+                return self._module_target(matches, parts[length:], seen, use)
         return _Binding("external", ".".join(parts))
 
     def _module_target(
-        self, matches: list[_Scope], attributes: list[str], seen: frozenset
+        self,
+        matches: list[_Scope],
+        attributes: list[str],
+        seen: frozenset,
+        use: _Use | None = None,
     ) -> _Binding:
         if len(matches) != 1:
             return _Binding("unknown", "Import matches multiple selected modules")
-        return self._follow(_Binding("module", scope=matches[0]), attributes, seen)
+        return self._follow(_Binding("module", scope=matches[0]), attributes, seen, use)
+
+    def _ordinary_class(self, scope: _Scope, seen: frozenset) -> bool:
+        node = scope.node
+        if (
+            not isinstance(node, ast.ClassDef)
+            or node.decorator_list
+            or node.keywords
+            or {"__new__", "__getattribute__", "__getattr__"} & scope.bindings.keys()
+        ):
+            return False
+        return all(
+            self.resolve_expression(scope.parent, base, inference=True, seen=seen)
+            == _Binding("builtin", "object")
+            for base in node.bases
+        )
+
+    def _construction(
+        self, binding: _Binding, use: _Use | None, seen: frozenset
+    ) -> _Binding:
+        unknown = _Binding("unknown", "Assignment or deletion obscures target")
+        if (
+            use is None
+            or use.inference
+            or use.scope is not binding.scope
+            or not self._available(binding, use)
+        ):
+            return unknown
+        constructor = self.resolve_expression(
+            binding.scope, binding.value.func, inference=True, seen=seen
+        )
+        if constructor.kind == "class" and self._ordinary_class(
+            constructor.scope, seen
+        ):
+            return _Binding("instance", scope=constructor.scope)
+        if (
+            constructor.kind == "external"
+            and constructor.target in _EXTERNAL_CONSTRUCTORS
+        ):
+            return _Binding("external_instance", constructor.target)
+        return unknown
 
     def _follow(
-        self, binding: _Binding, attributes: list[str], seen: frozenset
+        self,
+        binding: _Binding,
+        attributes: list[str],
+        seen: frozenset,
+        use: _Use | None = None,
     ) -> _Binding:
         key = (binding, tuple(attributes))
         if key in seen:
             return _Binding("unknown", "Cyclic source binding")
         seen = seen | {key}
+        if use is not None and use.inference and not self._available(binding, use):
+            return _Binding(
+                "unknown", "Constructor binding is conditional or not yet defined"
+            )
+        if binding.kind == "construction":
+            return self._follow(
+                self._construction(binding, use, seen), attributes, seen, use
+            )
+        if binding.kind in {"instance", "external_instance"}:
+            if len(attributes) != 1:
+                return _Binding("unknown", "Assignment or deletion obscures target")
+            if binding.kind == "external_instance":
+                return _Binding("external", f"{binding.target}.{attributes[0]}")
+            method_use = replace(use, inference=True)
+            method = self._follow(
+                self._member(binding.scope, attributes[0], method_use),
+                [],
+                seen,
+                method_use,
+            )
+            if method.kind == "implemented":
+                return method
+            return _Binding("unknown", "Assignment or deletion obscures target")
         if binding.kind == "import":
-            return self._import(binding, attributes, seen)
+            return self._import(binding, attributes, seen, use)
         if attributes and binding.kind in {"module", "class", "receiver"}:
             return self._follow(
-                self._member(binding.scope, attributes[0]), attributes[1:], seen
+                self._member(binding.scope, attributes[0], use),
+                attributes[1:],
+                seen,
+                use,
             )
         if attributes and binding.kind != "unknown":
             return _Binding("unknown", "Attribute target requires runtime information")
@@ -437,7 +614,15 @@ class _Resolver:
     def resolve(self, call: _Call) -> _Binding:
         return self.resolve_expression(call.scope, call.target)
 
-    def resolve_expression(self, scope: _Scope, node: ast.expr) -> _Binding:
+    def resolve_expression(
+        self,
+        scope: _Scope,
+        node: ast.expr,
+        *,
+        inference: bool = False,
+        seen: frozenset = frozenset(),
+    ) -> _Binding:
+        use = _Use(scope, node, inference)
         attributes: list[str] = []
         while isinstance(node, ast.Attribute):
             attributes.insert(0, node.attr)
@@ -446,7 +631,7 @@ class _Resolver:
             return _Binding(
                 "unknown", "Dynamic call expression requires runtime information"
             )
-        return self._follow(self._lookup(scope, node.id), attributes, frozenset())
+        return self._follow(self._lookup(scope, node.id, use), attributes, seen, use)
 
 
 def analyze_functional_processes(paths: Sequence[Path]) -> AnalysisResult:
