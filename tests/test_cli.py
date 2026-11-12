@@ -1,5 +1,8 @@
 """Behavioral tests for the functional-process identification command."""
 
+import json
+from pathlib import Path
+
 import pytest
 from typer.testing import CliRunner
 
@@ -29,7 +32,7 @@ def test_command_help_and_required_paths():
     assert "Missing argument" in missing_paths.stderr
 
 
-def test_readable_inventory_and_unresolved_calls(tmp_path):
+def test_json_inventory_and_unresolved_calls(tmp_path):
     source = tmp_path / "app.py"
     source.write_text(
         "from service import send\ndef run(callback):\n    send()\n    callback()\n",
@@ -41,17 +44,40 @@ def test_readable_inventory_and_unresolved_calls(tmp_path):
 
     assert result.exit_code == 0
     assert result.stderr == ""
-    assert f"Rule: {FP_RULE_ID}" in result.stdout
-    assert "Selected files: 1" in result.stdout
-    assert "Confirmed FPs: 2" in result.stdout
-    assert "run [implemented]" in result.stdout
-    assert f"Definition: {source.resolve()}:2:0" in result.stdout
-    assert "service.send [external]" in result.stdout
-    assert "Callable type: unverified" in result.stdout
-    assert f"call: send() at {source.resolve()}:3:4" in result.stdout
-    assert "Unresolved calls: 1 (excluded from FP count)" in result.stdout
-    assert f"callback() at {source.resolve()}:4:4" in result.stdout
-    assert analysis.unresolved_calls[0].reason in result.stdout
+    report = json.loads(result.stdout)
+    assert report == analysis.to_dict()
+    assert report["rule_id"] == FP_RULE_ID
+    assert report["selected_files"] == [str(source.resolve())]
+    assert report["confirmed_fp_count"] == 2
+    assert report["has_unresolved_calls"] is True
+    processes = {item["name"]: item for item in report["functional_processes"]}
+    assert processes["run"]["classification"] == "implemented"
+    assert processes["run"]["definition"] == {
+        "path": str(source.resolve()),
+        "line": 2,
+        "column": 0,
+    }
+    external = processes["service.send"]
+    assert external["classification"] == "external"
+    assert external["definition"] is None
+    assert external["callable_type_verified"] is False
+    assert external["evidence"] == [
+        {
+            "location": {"path": str(source.resolve()), "line": 3, "column": 4},
+            "expression": "send()",
+            "enclosing_scope": "run",
+            "kind": "call",
+        }
+    ]
+    (unresolved,) = report["unresolved_calls"]
+    assert unresolved["evidence"]["expression"] == "callback()"
+    assert unresolved["evidence"]["location"] == {
+        "path": str(source.resolve()),
+        "line": 4,
+        "column": 4,
+    }
+    assert unresolved["reason"] == analysis.unresolved_calls[0].reason
+    assert result.stdout.endswith("\n")
 
 
 @pytest.mark.parametrize("selection", ["file", "directory", "multiple", "overlap"])
@@ -73,10 +99,12 @@ def test_selected_paths_and_deduplication(tmp_path, selection):
 
     count = 1 if selection == "file" else 2
     assert result.exit_code == 0
-    assert f"Selected files: {count}" in result.stdout
-    assert f"Confirmed FPs: {count}" in result.stdout
-    assert result.stdout.count("first [implemented]") == 1
-    assert result.stdout.count("second [implemented]") == count - 1
+    report = json.loads(result.stdout)
+    assert len(report["selected_files"]) == count
+    assert report["confirmed_fp_count"] == count
+    names = [item["name"] for item in report["functional_processes"]]
+    assert names.count("first") == 1
+    assert names.count("second") == count - 1
 
 
 def test_relative_path(tmp_path, monkeypatch):
@@ -87,7 +115,12 @@ def test_relative_path(tmp_path, monkeypatch):
     result = runner.invoke(app, ["fpid", "app.py"])
 
     assert result.exit_code == 0
-    assert f"Definition: {source.resolve()}:1:0" in result.stdout
+    report = json.loads(result.stdout)
+    assert report["functional_processes"][0]["definition"] == {
+        "path": str(source.resolve()),
+        "line": 1,
+        "column": 0,
+    }
 
 
 def test_valid_source_with_no_processes(tmp_path):
@@ -97,9 +130,11 @@ def test_valid_source_with_no_processes(tmp_path):
     result = runner.invoke(app, ["fpid", str(source)])
 
     assert result.exit_code == 0
-    assert "Confirmed FPs: 0" in result.stdout
-    assert "Unresolved calls: 0" in result.stdout
-    assert "Functional processes:\n  None" in result.stdout
+    report = json.loads(result.stdout)
+    assert report["confirmed_fp_count"] == 0
+    assert report["has_unresolved_calls"] is False
+    assert report["functional_processes"] == []
+    assert report["unresolved_calls"] == []
 
 
 @pytest.mark.parametrize(
@@ -129,15 +164,21 @@ def test_analysis_errors_have_no_partial_inventory(tmp_path, kind, code):
 
     assert result.exit_code == 1
     assert result.stdout == ""
-    assert code in result.stderr
+    (issue,) = json.loads(result.stderr)["issues"]
+    assert issue["code"] == code
+    assert set(issue) == {"code", "path", "message", "line", "column"}
     if kind == "empty":
-        assert "<scope>" in result.stderr
-        assert "No Python files selected" in result.stderr
+        assert issue["path"] is None
+        assert issue["message"] == "No Python files selected"
     else:
-        assert str(selected.resolve()) in result.stderr
+        assert issue["path"] == str(selected.resolve())
     if kind == "syntax":
-        assert f"{selected.resolve()}:1:12" in result.stderr
-        assert "invalid syntax" in result.stderr
+        assert issue["line"] == 1
+        assert issue["column"] == 12
+        assert "invalid syntax" in issue["message"]
+    else:
+        assert issue["line"] is None
+        assert issue["column"] is None
     assert "Traceback" not in result.stderr
 
 
@@ -151,7 +192,100 @@ def test_all_analysis_issues_are_reported(tmp_path):
 
     assert result.exit_code == 1
     assert result.stdout == ""
-    assert "syntax_error" in result.stderr
-    assert "decode_error" in result.stderr
-    assert str(first.resolve()) in result.stderr
-    assert str(second.resolve()) in result.stderr
+    issues = json.loads(result.stderr)["issues"]
+    assert {issue["code"] for issue in issues} == {"syntax_error", "decode_error"}
+    assert {issue["path"] for issue in issues} == {
+        str(first.resolve()),
+        str(second.resolve()),
+    }
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_output_file(tmp_path, monkeypatch, existing):
+    source = tmp_path / "app.py"
+    source.write_text("def café(): pass\ncafé()\n", encoding="utf-8")
+    output = tmp_path / "report with spaces.json"
+    if existing:
+        output.write_text("old report", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+
+    result = runner.invoke(app, ["fpid", "app.py", "--output", output.name])
+
+    assert result.exit_code == 0
+    assert result.stdout == result.stderr == ""
+    text = output.read_text(encoding="utf-8")
+    assert text == analyze_functional_processes([source]).to_json() + "\n"
+    assert "café" in text
+    assert json.loads(text)["confirmed_fp_count"] == 1
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_analysis_failure_leaves_output_untouched(tmp_path, existing):
+    source = tmp_path / "broken.py"
+    source.write_text("def broken(:", encoding="utf-8")
+    output = tmp_path / "report.json"
+    if existing:
+        output.write_bytes(b"old report")
+
+    result = runner.invoke(app, ["fpid", str(source), "--output", str(output)])
+
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert json.loads(result.stderr)["issues"][0]["code"] == "syntax_error"
+    assert output.exists() is existing
+    if existing:
+        assert output.read_bytes() == b"old report"
+
+
+@pytest.mark.parametrize(
+    "kind", ["missing_parent", "directory", "permission", "source"]
+)
+def test_output_errors(tmp_path, monkeypatch, kind):
+    source = tmp_path / "app.py"
+    content = "def run(): pass\n"
+    source.write_text(content, encoding="utf-8")
+    output = tmp_path / "report.json"
+    if kind == "missing_parent":
+        output = tmp_path / "missing" / "report.json"
+    elif kind == "directory":
+        output = tmp_path
+    elif kind == "source":
+        output = source
+    else:
+
+        def deny_write(*args, **kwargs):
+            raise PermissionError("write denied")
+
+        monkeypatch.setattr(Path, "write_text", deny_write)
+
+    result = runner.invoke(app, ["fpid", str(source), "--output", str(output)])
+
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    (issue,) = json.loads(result.stderr)["issues"]
+    assert issue["code"] == "output_error"
+    assert issue["path"] == str(output)
+    assert issue["line"] is issue["column"] is None
+    assert source.read_text(encoding="utf-8") == content
+
+
+@pytest.mark.parametrize("link_type", ["symlink", "hardlink"])
+def test_output_cannot_overwrite_linked_source(tmp_path, link_type):
+    source = tmp_path / "app.py"
+    content = "def run(): pass\n"
+    source.write_text(content, encoding="utf-8")
+    output = tmp_path / "linked.json"
+    try:
+        if link_type == "symlink":
+            output.symlink_to(source)
+        else:
+            output.hardlink_to(source)
+    except OSError:
+        pytest.skip("Creating links is unavailable on this host")
+
+    result = runner.invoke(app, ["fpid", str(source), "--output", str(output)])
+
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert json.loads(result.stderr)["issues"][0]["code"] == "output_error"
+    assert source.read_text(encoding="utf-8") == content

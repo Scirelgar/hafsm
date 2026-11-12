@@ -1,10 +1,25 @@
 """Immutable records returned by the functional-process analyzer."""
 
-from dataclasses import dataclass
+import json
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Literal
 
 FP_RULE_ID = "python-functions-and-methods-v1"
+
+
+def _json_value(value: object) -> object:
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, dict):
+        return {key: _json_value(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_value(item) for item in value]
+    return value
+
+
+def _record_dict(record: object) -> dict[str, object]:
+    return {key: _json_value(value) for key, value in asdict(record).items()}
 
 
 @dataclass(frozen=True)
@@ -65,10 +80,22 @@ class AnalysisResult:
         """Return whether the count omits calls requiring further resolution."""
         return bool(self.unresolved_calls)
 
+    def to_dict(self) -> dict[str, object]:
+        """Return all result fields and derived counts as JSON-compatible values."""
+        return {
+            **_record_dict(self),
+            "confirmed_fp_count": self.confirmed_fp_count,
+            "has_unresolved_calls": self.has_unresolved_calls,
+        }
+
+    def to_json(self) -> str:
+        """Return indented JSON, preserving Unicode source text and paths."""
+        return json.dumps(self.to_dict(), indent=2, ensure_ascii=False)
+
 
 @dataclass(frozen=True)
 class AnalysisIssue:
-    """A fatal input problem preventing a complete analysis."""
+    """A fatal problem preventing analysis or report output."""
 
     code: Literal[
         "invalid_path",
@@ -77,11 +104,16 @@ class AnalysisIssue:
         "read_error",
         "decode_error",
         "syntax_error",
+        "output_error",
     ]
     path: Path | None
     message: str
     line: int | None = None
     column: int | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        """Return the issue fields as JSON-compatible values."""
+        return _record_dict(self)
 
 
 class AnalysisError(ValueError):

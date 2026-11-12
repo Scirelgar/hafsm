@@ -14,14 +14,17 @@ Use `fpid` with one or more paths to Python files or directories. The paths toge
 uv run qosmic fpid application/
 uv run qosmic fpid src/app.py scripts/
 uv run qosmic fpid "path with spaces/app.py"
+uv run qosmic fpid application/ --output analysis.json
 uv run qosmic fpid --help
 ```
 
-The command prints the mapping rule, selected-file count, confirmed functional-process (FP) count, and unresolved-call count. Its inventory lists process names, classifications, and definition locations, with evidence locations and an unverified callable-type notice for external services. Unresolved calls are listed with their locations and reasons and are excluded from the FP count.
+The command prints one indented JSON document to stdout. Use `--output PATH` to save UTF-8 JSON to a file instead, with no stdout output. The parent directory must exist. Existing reports are overwritten, but selected source files cannot be used as output destinations.
 
-Locations use `path:line:column`, with one-based lines and zero-based UTF-8 byte columns. Syntax-error diagnostics retain Python's one-based positions.
+The JSON contains `rule_id`, `selected_files` (absolute path strings), `confirmed_fp_count`, `has_unresolved_calls`, `functional_processes`, and `unresolved_calls`. Each functional process includes `identity`, `name`, `classification`, `definition`, `evidence`, and `callable_type_verified`. Definitions are location objects or `null` for external services. Evidence includes `location`, `expression`, `enclosing_scope`, and `kind` (`call` or `decorator`) for both implemented and external processes. Unresolved entries contain `evidence` and `reason` and are excluded from the FP count. Empty collections are JSON arrays.
 
-A successful analysis exits with code `0`, including when there are no FPs or some calls remain unresolved. Analysis failures print structured issue diagnostics to stderr and exit with code `1`, without a partial inventory. Omitting the required paths is a usage error and exits with code `2`.
+Locations are objects containing `path`, `line`, and `column`, with one-based lines and zero-based UTF-8 byte columns. Syntax-error diagnostics retain Python's one-based positions.
+
+A successful analysis exits with code `0`, including when there are no FPs or some calls remain unresolved. Analysis failures print one JSON object, `{"issues": [...]}`, to stderr and exit with code `1`, without a partial inventory or changes to an existing report. Each issue includes `code`, `path`, `message`, `line`, and `column`; absent values are `null`. File-output failures use the same structure with code `output_error` and exit with code `1`. Omitting the required paths is a usage error and exits with code `2`. Help and usage errors retain their standard text formatting.
 
 ## Functional Process Identification (Python API)
 
@@ -43,15 +46,12 @@ except AnalysisError as error:
     for issue in error.issues:
         print(issue.code, issue.path, issue.message)
 else:
-    print("Rule:", result.rule_id)
-    print("Identified FPs:", result.confirmed_fp_count)
-    for fp in result.functional_processes:
-        print(fp.name, fp.classification, fp.definition)
-        for evidence in fp.evidence:
-            print(evidence.location, evidence.expression, evidence.kind)
-    for unresolved in result.unresolved_calls:
-        print("To resolve:", unresolved.evidence.expression, unresolved.reason)
+    print(result.to_json())
+    Path("analysis.json").write_text(result.to_json() + "\n", encoding="utf-8")
+    report = result.to_dict()  # JSON-compatible values for downstream processing.
 ```
+
+The analyzer continues to return immutable Python records. `to_dict()` converts all nested records to dictionaries, paths to strings, and tuples to arrays, and includes the derived count and unresolved-call flag. `to_json()` returns the same data as indented JSON with Unicode preserved. Both preserve the analyzer's existing ordering. `AnalysisIssue.to_dict()` also provides JSON-compatible diagnostics for Python callers.
 
 ### Script Scope
 
