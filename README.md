@@ -67,7 +67,7 @@ Implemented callables are named function and method definitions within scope, ea
 
 Excluded constructs are anonymous functions, Python built-ins, class declarations, and recognized class-construction calls. Constructor method definitions remain implemented callables. Analysis is syntactic: function bodies, parameter defaults, and conditional branches are traversed regardless of reachability, while annotations and type alias values are omitted.
 
-Lambda bodies are traversed, but calls through assigned variables remain unresolved, including variables directly assigned a lambda. Assignment aliases are not inferred.
+Lambda bodies are traversed, but calls through assigned callable aliases remain unresolved, including variables directly assigned a lambda. Assignment aliases are not inferred. Direct constructor assignments can establish receivers for subsequent method calls as described below.
 
 ### Results and Resolution Limits
 
@@ -76,6 +76,27 @@ The immutable `AnalysisResult` separates the **FP inventory** from **unresolved 
 **Static resolution** uses lexical bindings and imports between selected files, including re-exports and methods qualified by their class or its `self`/`cls` receiver. External relative imports require selected package initializers for normalization. **Runtime-dependent resolution** remains unresolved when source bindings are ambiguous or require data-flow or dynamic-dispatch inference. Enclosing bindings affected by `global`/`nonlocal` writes are invalidated conservatively. Runtime mutation, generated wrappers, and implicit protocol calls are not simulated.
 
 `confirmed_fp_count` counts only inventory entries; `has_unresolved_calls` signals omitted targets. A result without unresolved calls still carries the limitations of static resolution and unverified external types. **Input failures**, including an empty scope or unreadable or invalid source, raise `AnalysisError` with structured `AnalysisIssue` records and return no partial measurement. Syntax-error positions follow Python's one-based `SyntaxError` conventions.
+
+### Constructor Assignments
+
+A direct assignment such as `qc = QuantumCircuit(1)` can establish the receiver for a later call such as `qc.rx(0.1, 0)`. Annotated assignments with a constructor value are supported too; the annotation itself is ignored. The assignment must be directly in a module or function body, the receiver must have exactly one binding, and the method reference must follow the complete assignment in the same lexical scope. A conflicting write or deletion anywhere in that scope invalidates the receiver for all calls.
+
+Constructor evidence comes from ordinary classes in selected files, including import aliases and re-exports, or from a small built-in catalog. Source classes must be undecorated, have no class keywords or bases other than the resolved built-in `object`, and define none of `__new__`, `__getattribute__`, or `__getattr__`. Constructor bindings must be unconditional and precede construction; bindings in enclosing scopes must precede the intervening function/class definitions. Selected imported modules are checked independently of the importing file's source positions.
+
+The external catalog contains `qiskit.QuantumCircuit` and `qiskit.circuit.QuantumCircuit`, the public import paths documented by [IBM](https://quantum.cloud.ibm.com/docs/en/api/qiskit/qiskit.circuit.QuantumCircuit). It is maintained in the analyzer and does not import Qiskit. Other imported callables, including factories and uncatalogued classes, do not establish instance types. Selected source definitions take precedence over the catalog.
+
+```python
+from qiskit import QuantumCircuit as QC
+
+def build():
+    qc = QC(1)
+    qc.rx(0.1, 0)
+    qc.rz(0.2, 0)
+```
+
+This example identifies four FPs: `build`, `qiskit.QuantumCircuit`, `qiskit.QuantumCircuit.rx`, and `qiskit.QuantumCircuit.rz`. External identities retain the resolved import path, and all external entries keep `callable_type_verified=false`: catalog membership supplies receiver provenance without verifying each member. Source-defined methods reuse their implemented FP identities; class construction remains excluded and does not add implicit constructor-method evidence.
+
+Only immediate methods on the assigned receiver are resolved. Conditional/loop/exception initialization, assignment aliases, unpacking, chained assignments, walrus assignments, calls through the instance itself, cross-scope receivers, parameter-default inference, and methods on returned values such as `QC(1).rx(...)` remain unresolved. Runtime attribute mutation and generated wrappers retain the general static-analysis limitations above.
 
 ## Contributing
 

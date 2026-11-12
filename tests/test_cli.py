@@ -80,6 +80,44 @@ def test_json_inventory_and_unresolved_calls(tmp_path):
     assert result.stdout.endswith("\n")
 
 
+def test_json_resolves_methods_on_assigned_constructor_instances(tmp_path):
+    source = tmp_path / "circuit.py"
+    source.write_text(
+        "from qiskit import QuantumCircuit\n"
+        "def build():\n"
+        "    qc = QuantumCircuit(1)\n"
+        "    qc.rx(0.1, 0)\n"
+        "    qc.rz(0.2, 0)\n",
+        encoding="utf-8",
+    )
+    result = runner.invoke(app, ["fpid", str(source)])
+    assert result.exit_code == 0
+    assert result.stderr == ""
+    report = json.loads(result.stdout)
+    assert report == analyze_functional_processes([source]).to_dict()
+    assert report["confirmed_fp_count"] == 4
+    assert report["has_unresolved_calls"] is False
+    assert report["unresolved_calls"] == []
+    processes = {item["name"]: item for item in report["functional_processes"]}
+    assert set(processes) == {
+        "build",
+        "qiskit.QuantumCircuit",
+        "qiskit.QuantumCircuit.rx",
+        "qiskit.QuantumCircuit.rz",
+    }
+    rx = processes["qiskit.QuantumCircuit.rx"]
+    assert rx["identity"] == "external:qiskit.QuantumCircuit.rx"
+    assert rx["callable_type_verified"] is False
+    assert rx["evidence"] == [
+        {
+            "location": {"path": str(source.resolve()), "line": 4, "column": 4},
+            "expression": "qc.rx(0.1, 0)",
+            "enclosing_scope": "build",
+            "kind": "call",
+        }
+    ]
+
+
 @pytest.mark.parametrize("selection", ["file", "directory", "multiple", "overlap"])
 def test_selected_paths_and_deduplication(tmp_path, selection):
     directory = tmp_path / "application scope"

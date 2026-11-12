@@ -689,3 +689,344 @@ def test_selected_relative_module_resolves_without_package_initializer(tmp_path)
     result = analyze_functional_processes([tmp_path])
     assert set(by_name(result)) == {"run"}
     assert not result.has_unresolved_calls
+
+
+@pytest.mark.parametrize(
+    "imports, constructor, target",
+    [
+        (
+            "from qiskit import QuantumCircuit",
+            "QuantumCircuit",
+            "qiskit.QuantumCircuit",
+        ),
+        ("from qiskit import QuantumCircuit as QC", "QC", "qiskit.QuantumCircuit"),
+        ("import qiskit as q", "q.QuantumCircuit", "qiskit.QuantumCircuit"),
+        (
+            "from qiskit.circuit import QuantumCircuit as QC",
+            "QC",
+            "qiskit.circuit.QuantumCircuit",
+        ),
+        (
+            "import qiskit.circuit as circuit",
+            "circuit.QuantumCircuit",
+            "qiskit.circuit.QuantumCircuit",
+        ),
+    ],
+)
+@pytest.mark.parametrize("annotation", ["", ": missing_annotations.marker()"])
+def test_external_constructor_assignments_group_method_evidence(
+    tmp_path, imports, constructor, target, annotation
+):
+    path = write_source(
+        tmp_path,
+        "circuit.py",
+        f"{imports}\n"
+        "def build():\n"
+        f"    qc{annotation} = {constructor}(1)\n"
+        "    qc.rx(0.1, 0)\n"
+        "    qc.rz(0.2, 0)\n"
+        "    qc.rx(0.3, 0)\n"
+        f"    other = {constructor}(1)\n"
+        "    other.rx(0.4, 0)\n",
+    )
+    result = analyze_functional_processes([path])
+    processes = by_name(result)
+    assert set(processes) == {"build", target, f"{target}.rx", f"{target}.rz"}
+    assert result.confirmed_fp_count == 4
+    assert not result.has_unresolved_calls
+    assert len(processes[target].evidence) == 2
+    rx = processes[f"{target}.rx"]
+    assert rx.identity == f"external:{target}.rx"
+    assert rx.classification == "external"
+    assert rx.definition is None
+    assert not rx.callable_type_verified
+    assert not processes[target].callable_type_verified
+    assert [item.location.line for item in rx.evidence] == [4, 6, 8]
+    assert all(item.location.column == 4 for item in rx.evidence)
+    assert all(item.enclosing_scope == "build" for item in rx.evidence)
+
+
+@pytest.mark.parametrize("style", ["local", "import", "module", "reexport"])
+@pytest.mark.parametrize("bases", ["", "(object)"])
+def test_selected_class_instances_reuse_method_identity(tmp_path, style, bases):
+    definition = (
+        f"class Service{bases}:\n"
+        "    def __init__(self):\n"
+        "        raise AssertionError('Source must not execute')\n"
+        "    def run(self):\n"
+        "        pass\n"
+    )
+    if style == "local":
+        prefix, constructor = definition, "Service"
+        selection = [tmp_path / "main.py"]
+        helper = tmp_path / "main.py"
+    else:
+        helper = write_source(tmp_path, "pkg/service.py", definition)
+        write_source(
+            tmp_path, "pkg/__init__.py", "from .service import Service as Public"
+        )
+        prefix, constructor = {
+            "import": ("from pkg.service import Service as S\n", "S"),
+            "module": ("import pkg.service as service\n", "service.Service"),
+            "reexport": ("from pkg import Public\n", "Public"),
+        }[style]
+        selection = [tmp_path]
+    write_source(
+        tmp_path,
+        "main.py",
+        prefix + "def build():\n"
+        f"    first = {constructor}()\n"
+        f"    second = {constructor}()\n"
+        "    first.run()\n"
+        "    second.run()\n"
+        f"    {constructor}.run(None)\n",
+    )
+    result = analyze_functional_processes(selection)
+    processes = by_name(result)
+    assert set(processes) == {"Service.__init__", "Service.run", "build"}
+    assert not result.has_unresolved_calls
+    assert processes["Service.__init__"].evidence == ()
+    run = processes["Service.run"]
+    assert run.definition.path == helper.resolve()
+    assert run.classification == "implemented"
+    assert run.callable_type_verified
+    assert len(run.evidence) == 3
+
+
+@pytest.mark.parametrize(
+    "body, expression",
+    [
+        ("qc.rx(0.1, 0)\nqc = QC(1)", "qc.rx(0.1, 0)"),
+        ("qc.rx(0.1, 0); qc = QC(1)", "qc.rx(0.1, 0)"),
+        ("qc = QC(qc.rx(0.1, 0))", "qc.rx(0.1, 0)"),
+        ("qc = QC(1)\nqc = QC(2)\nqc.rx(0.1, 0)", "qc.rx(0.1, 0)"),
+        ("qc = QC(1)\nqc.rx(0.1, 0)\ndel qc", "qc.rx(0.1, 0)"),
+        ("qc = QC(1)\nqc += replacement\nqc.rx(0.1, 0)", "qc.rx(0.1, 0)"),
+        ("if flag:\n    qc = QC(1)\nqc.rx(0.1, 0)", "qc.rx(0.1, 0)"),
+        ("for item in items:\n    qc = QC(1)\nqc.rx(0.1, 0)", "qc.rx(0.1, 0)"),
+        ("while flag:\n    qc = QC(1)\nqc.rx(0.1, 0)", "qc.rx(0.1, 0)"),
+        (
+            "try:\n    qc = QC(1)\nexcept Exception:\n    pass\nqc.rx(0.1, 0)",
+            "qc.rx(0.1, 0)",
+        ),
+        ("with resource:\n    qc = QC(1)\nqc.rx(0.1, 0)", "qc.rx(0.1, 0)"),
+        (
+            "match item:\n    case 1:\n        qc = QC(1)\nqc.rx(0.1, 0)",
+            "qc.rx(0.1, 0)",
+        ),
+        ("qc = other = QC(1)\nqc.rx(0.1, 0)", "qc.rx(0.1, 0)"),
+        ("qc, other = QC(1)\nqc.rx(0.1, 0)", "qc.rx(0.1, 0)"),
+        ("(qc := QC(1))\nqc.rx(0.1, 0)", "qc.rx(0.1, 0)"),
+        ("qc: QC\nqc.rx(0.1, 0)", "qc.rx(0.1, 0)"),
+        ("qc = QC(1)\nother = qc\nother.rx(0.1, 0)", "other.rx(0.1, 0)"),
+        ("Alias = QC\nqc = Alias(1)\nqc.rx(0.1, 0)", "qc.rx(0.1, 0)"),
+        ("qc = QC(1)\nqc.rx.__call__(0.1, 0)", "qc.rx.__call__(0.1, 0)"),
+        ("qc = QC(1)\nqc()", "qc()"),
+        ("qc = QC(1)\ndef use():\n    qc.rx(0.1, 0)", "qc.rx(0.1, 0)"),
+        ("def use(qc):\n    qc.rx(0.1, 0)", "qc.rx(0.1, 0)"),
+        (
+            "def build(QC):\n    qc = QC(1)\n    qc.rx(0.1, 0)",
+            "qc.rx(0.1, 0)",
+        ),
+        (
+            "qc = QC(1)\ndef use(qc=qc):\n    qc.rx(0.1, 0)",
+            "qc.rx(0.1, 0)",
+        ),
+        ("QC(1).rx(0.1, 0)", "QC(1).rx(0.1, 0)"),
+    ],
+)
+def test_unsupported_instance_assignments_stay_unresolved(tmp_path, body, expression):
+    path = write_source(
+        tmp_path, "unsupported.py", "from qiskit import QuantumCircuit as QC\n" + body
+    )
+    result = analyze_functional_processes([path])
+    assert expression in {item.evidence.expression for item in result.unresolved_calls}
+    assert "qiskit.QuantumCircuit.rx" not in by_name(result)
+
+
+@pytest.mark.parametrize(
+    "imports",
+    [
+        "if flag:\n    from qiskit import QuantumCircuit as QC",
+        "try:\n    from qiskit import QuantumCircuit as QC\nexcept ImportError:\n    pass",
+        "from qiskit import QuantumCircuit as QC\nfrom other import QC",
+        "from unknown import QuantumCircuit as QC",
+        "from qiskit import make_circuit as QC",
+        "from qiskit import QuantumCircuit as QC\nQC = replacement",
+    ],
+)
+def test_uncertain_constructor_bindings_do_not_infer_instances(tmp_path, imports):
+    path = write_source(tmp_path, "imports.py", imports + "\nqc = QC(1)\nqc.rx(0.1, 0)")
+    result = analyze_functional_processes([path])
+    assert result.unresolved_calls[-1].evidence.expression == "qc.rx(0.1, 0)"
+    assert "qiskit.QuantumCircuit.rx" not in by_name(result)
+
+
+@pytest.mark.parametrize(
+    "imports",
+    [
+        "from qiskit import QuantumCircuit as QC\nfrom qiskit import QuantumCircuit as QC",
+        "if flag:\n    from qiskit import QuantumCircuit as QC\n"
+        "from qiskit import QuantumCircuit as QC",
+        "from qiskit import QuantumCircuit as QC\n"
+        "if flag:\n    from qiskit import QuantumCircuit as QC",
+        "import qiskit.circuit\nimport qiskit.quantum_info\n"
+        "from qiskit import QuantumCircuit as QC",
+    ],
+)
+def test_repeated_constructor_imports_keep_unconditional_evidence(tmp_path, imports):
+    path = write_source(tmp_path, "imports.py", imports + "\nqc = QC(1); qc.rx(0.1, 0)")
+    result = analyze_functional_processes([path])
+    assert not result.has_unresolved_calls
+    assert "qiskit.QuantumCircuit.rx" in by_name(result)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "qc = QC(1)\nfrom qiskit import QuantumCircuit as QC\nqc.rx(0.1, 0)",
+        "def build():\n    qc = QC(1)\n    qc.rx(0.1, 0)\n"
+        "from qiskit import QuantumCircuit as QC",
+        "qc = Service()\nclass Service:\n    def run(self): pass\nqc.run()",
+    ],
+)
+def test_later_constructor_bindings_do_not_infer_instances(tmp_path, source):
+    result = analyze_functional_processes([write_source(tmp_path, "later.py", source)])
+    assert result.unresolved_calls[-1].evidence.expression in {
+        "qc.rx(0.1, 0)",
+        "qc.run()",
+    }
+
+
+@pytest.mark.parametrize(
+    "definition",
+    [
+        "@decorate\nclass Service:\n    def run(self): pass",
+        "class Service(metaclass=Meta):\n    def run(self): pass",
+        "class Base: pass\nclass Service(Base):\n    def run(self): pass",
+        "class Service:\n    def __new__(cls): return object()\n"
+        "    def run(self): pass",
+        "class Service:\n    def __getattribute__(self, name): pass\n"
+        "    def run(self): pass",
+        "if flag:\n    class Service:\n        def run(self): pass",
+        "class Service:\n    if flag:\n        def run(self): pass",
+        "def Service(): pass",
+    ],
+)
+def test_dynamic_source_class_construction_stays_unresolved(tmp_path, definition):
+    result = analyze_functional_processes(
+        [
+            write_source(
+                tmp_path, "classes.py", definition + "\nobj = Service()\nobj.run()"
+            )
+        ]
+    )
+    assert result.unresolved_calls[-1].evidence.expression == "obj.run()"
+    assert all(
+        not process.evidence
+        for process in result.functional_processes
+        if process.name.endswith(".run")
+    )
+
+
+@pytest.mark.parametrize("declaration", ["global", "nonlocal"])
+def test_enclosing_writes_invalidate_constructed_instances(tmp_path, declaration):
+    from textwrap import indent
+
+    body = (
+        "qc = QC(1)\n"
+        f"def replace():\n    {declaration} qc\n    qc = replacement\n"
+        "qc.rx(0.1, 0)\n"
+    )
+    if declaration == "nonlocal":
+        body = "def outer():\n" + indent(body, "    ")
+    result = analyze_functional_processes(
+        [
+            write_source(
+                tmp_path,
+                "writes.py",
+                "from qiskit import QuantumCircuit as QC\n" + body,
+            )
+        ]
+    )
+    assert result.unresolved_calls[-1].evidence.expression == "qc.rx(0.1, 0)"
+    assert "qiskit.QuantumCircuit.rx" not in by_name(result)
+
+
+def test_constructor_catalog_never_imports_or_expands_source_scope(
+    tmp_path, monkeypatch
+):
+    import builtins
+
+    original_import = builtins.__import__
+
+    def forbid_qiskit(name, *args, **kwargs):
+        if name == "qiskit" or name.startswith("qiskit."):
+            raise AssertionError("Dependency imports are forbidden")
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", forbid_qiskit)
+    write_source(tmp_path, "qiskit.py", "deliberately invalid Python !!!")
+    path = write_source(
+        tmp_path,
+        "main.py",
+        "from qiskit import QuantumCircuit\nqc = QuantumCircuit(1)\nqc.rx(0.1, 0)",
+    )
+    result = analyze_functional_processes([path])
+    assert result.selected_files == (path.resolve(),)
+    assert not result.has_unresolved_calls
+    assert "qiskit.QuantumCircuit.rx" in by_name(result)
+
+
+def test_selected_definitions_take_precedence_over_catalog(tmp_path):
+    write_source(tmp_path, "qiskit.py", "def QuantumCircuit(n): pass")
+    write_source(
+        tmp_path,
+        "main.py",
+        "from qiskit import QuantumCircuit\nqc = QuantumCircuit(1)\nqc.rx(0.1, 0)",
+    )
+    result = analyze_functional_processes([tmp_path])
+    assert set(by_name(result)) == {"QuantumCircuit"}
+    assert result.unresolved_calls[-1].evidence.expression == "qc.rx(0.1, 0)"
+
+
+def test_source_instance_call_is_not_mistaken_for_class_construction(tmp_path):
+    path = write_source(
+        tmp_path,
+        "callable.py",
+        "class Service:\n"
+        "    def __call__(self): pass\n"
+        "obj = Service()\n"
+        "obj()\n"
+        "obj.__call__()\n",
+    )
+    result = analyze_functional_processes([path])
+    assert set(by_name(result)) == {"Service.__call__"}
+    assert len(by_name(result)["Service.__call__"].evidence) == 1
+    (unresolved,) = result.unresolved_calls
+    assert unresolved.evidence.expression == "obj()"
+
+
+@pytest.mark.parametrize(
+    "submodule_import, resolved",
+    [
+        ("import qiskit.circuit", True),
+        ("if flag:\n    import qiskit.circuit", False),
+        ("", False),
+    ],
+)
+def test_selected_package_submodule_import_provenance(
+    tmp_path, submodule_import, resolved
+):
+    write_source(tmp_path, "qiskit/__init__.py", "")
+    write_source(
+        tmp_path,
+        "main.py",
+        f"import qiskit\n{submodule_import}\n"
+        "qc = qiskit.circuit.QuantumCircuit(1)\n"
+        "qc.rx(0.1, 0)\n",
+    )
+    result = analyze_functional_processes([tmp_path])
+    assert ("qiskit.circuit.QuantumCircuit.rx" in by_name(result)) is resolved
+    if not resolved:
+        assert result.unresolved_calls[-1].evidence.expression == "qc.rx(0.1, 0)"
