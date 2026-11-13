@@ -79,11 +79,11 @@ The immutable `AnalysisResult` separates the **FP inventory** from **unresolved 
 
 ### Constructor Assignments
 
-A direct assignment such as `qc = QuantumCircuit(1)` can establish the receiver for a later call such as `qc.rx(0.1, 0)`. Annotated assignments with a constructor value are supported too; the annotation itself is ignored. The assignment must be directly in a module or function body, the receiver must have exactly one binding, and the method reference must follow the complete assignment in the same lexical scope. A conflicting write or deletion anywhere in that scope invalidates the receiver for all calls.
+A direct assignment such as `qc = QuantumCircuit(1)` can establish the receiver for a later call such as `qc.rx(0.1, 0)`. Annotated assignments with a constructor value are supported too; the annotation itself is ignored. The assignment must be directly in a module or function body, the receiver must have exactly one binding, and the method reference must follow the complete assignment in the same lexical scope. A conflicting write or deletion anywhere in that scope invalidates the receiver for all calls. These same restrictions apply to assignments from known call results, described below.
 
 Constructor evidence comes from ordinary classes in selected files, including import aliases and re-exports, or from a small built-in catalog. Source classes must be undecorated, have no class keywords or bases other than the resolved built-in `object`, and define none of `__new__`, `__getattribute__`, or `__getattr__`. Constructor bindings must be unconditional and precede construction; bindings in enclosing scopes must precede the intervening function/class definitions. Selected imported modules are checked independently of the importing file's source positions.
 
-The external catalog contains `qiskit.QuantumCircuit` and `qiskit.circuit.QuantumCircuit`, the public import paths documented by [IBM](https://quantum.cloud.ibm.com/docs/en/api/qiskit/qiskit.circuit.QuantumCircuit), plus [`qiskit.primitives.StatevectorEstimator`](https://quantum.cloud.ibm.com/docs/en/api/qiskit/qiskit.primitives.StatevectorEstimator). It is maintained in the analyzer and does not import Qiskit. Other imported callables, including factories and uncatalogued classes, do not establish instance types. Selected source definitions take precedence over the catalog.
+The external constructor catalog contains `qiskit.QuantumCircuit` and `qiskit.circuit.QuantumCircuit`, the public import paths documented by [IBM](https://quantum.cloud.ibm.com/docs/en/api/qiskit/qiskit.circuit.QuantumCircuit), plus [`qiskit.primitives.StatevectorEstimator`](https://quantum.cloud.ibm.com/docs/en/api/qiskit/qiskit.primitives.StatevectorEstimator), [`qiskit.primitives.PrimitiveJob`](https://quantum.cloud.ibm.com/docs/en/api/qiskit/qiskit.primitives.PrimitiveJob), and [`numpy.random.RandomState`](https://numpy.org/doc/stable/reference/random/legacy.html). It is maintained in the analyzer and does not import these dependencies. Other imported callables require explicit return metadata to establish instance types. Selected source definitions take precedence over the catalog.
 
 ```python
 from qiskit import QuantumCircuit as QC
@@ -96,13 +96,13 @@ def build():
 
 This example identifies four FPs: `build`, `qiskit.QuantumCircuit`, `qiskit.QuantumCircuit.rx`, and `qiskit.QuantumCircuit.rz`. External identities retain the resolved import path, and all external entries keep `callable_type_verified=false`: catalog membership supplies receiver provenance without verifying each member. Source-defined methods reuse their implemented FP identities; class construction remains excluded and does not add implicit constructor-method evidence.
 
-Only immediate methods on the assigned receiver are resolved. Conditional/loop/exception initialization, assignment aliases, unpacking, chained assignments, walrus assignments, calls through the instance itself, cross-scope assigned receivers, and methods on returned values such as `QC(1).rx(...)` remain unresolved. Parameter arguments and defaults have the additional inference described below. Runtime attribute mutation and generated wrappers retain the general static-analysis limitations above.
+Only immediate methods on the assigned receiver are resolved. Conditional/loop/exception initialization, assignment aliases, unpacking, chained assignments, walrus assignments, calls through the instance itself, and cross-scope assigned receivers remain unresolved. Parameter arguments and defaults have the additional inference described below. Runtime attribute mutation and generated wrappers retain the general static-analysis limitations above.
 
 ### Parameter Evidence
 
 Parameters of an undecorated named nested function can establish method receivers when the function has at least one supported invocation and every use is a direct call or a supported callback registration. All invocations must establish the same receiver type for that parameter. Returning, aliasing, storing, or passing the function to an unsupported API prevents confirmation. Module-level functions and class methods can have unknown external callers, so their parameter evidence remains candidate-only; the existing special handling of `self` and `cls` is unchanged.
 
-Direct calls support positional-only, positional-or-keyword, keyword-only, and default arguments. Effective values can be known constructor expressions, preceding unambiguous constructor assignments in the caller's scope, or proven parameters forwarded through acyclic calls. An omitted argument uses its default in the defining scope. An explicit override does not conflict with an unused default. Unknown or conflicting arguments, invalid argument binding, caller-side `*args`/`**kwargs`, parameter writes/deletions, and recursive dependencies keep the target unresolved. Variadic parameters themselves remain unknown. Functions and constructor bindings must satisfy the source-order and unconditional-binding checks above.
+Direct calls support positional-only, positional-or-keyword, keyword-only, and default arguments. Effective values can be known constructor/call-result expressions, preceding unambiguous assignments of those values in the caller's scope, or proven parameters forwarded through acyclic calls. An omitted argument uses its default in the defining scope. An explicit override does not conflict with an unused default. Unknown or conflicting arguments, invalid argument binding, caller-side `*args`/`**kwargs`, parameter writes/deletions, and recursive dependencies keep the target unresolved. Variadic parameters themselves remain unknown. Functions and constructor bindings must satisfy the source-order and unconditional-binding checks above.
 
 Simple, dotted, and quoted class annotations can supply candidate types backed by selected ordinary classes or the constructor catalog. Annotations are never evaluated and supply no runtime call evidence. A supported annotation must agree with the actual argument type before confirmation; an annotation or default alone is insufficient. Other annotation forms, including unions and generics, are unsupported.
 
@@ -120,7 +120,23 @@ Unresolved parameter method calls expose any supported possible targets through 
 ]
 ```
 
-Candidate metadata never adds confirmed call evidence or inventory entries. Source-defined methods may already be counted through their definitions, independently of candidate evidence. External targets retain `callable_type_verified=false`. Calls without candidate evidence retain the original JSON shape, and parameter inference does not resolve methods on returned values such as `estimator.run(...).result()`.
+Candidate metadata never adds confirmed call evidence or inventory entries. Source-defined methods may already be counted through their definitions, independently of candidate evidence. External targets retain `callable_type_verified=false`. Calls without candidate evidence retain the original JSON shape.
+
+### Chained Calls and Known Return Types
+
+Methods on call results are resolved recursively when every intermediate receiver type is established. A recognized constructor establishes its own instance type, enabling `QuantumCircuit(1).rx(0.1, 0)`, `RandomState(seed=156).rand(2)`, and immediate methods on selected ordinary class instances. Other callees require an entry in the analyzer's immutable external return-type table. The initial entry maps `qiskit.primitives.StatevectorEstimator.run` to `qiskit.primitives.PrimitiveJob`, following [IBM's documented return type](https://quantum.cloud.ibm.com/docs/en/api/qiskit/qiskit.primitives.StatevectorEstimator). That job supplies the documented [`result()` method](https://quantum.cloud.ibm.com/docs/en/api/qiskit/qiskit.primitives.PrimitiveJob).
+
+```python
+from qiskit.primitives import StatevectorEstimator
+
+StatevectorEstimator(seed=156).run(pubs=[]).result()
+```
+
+This expression identifies three external FPs: the explicit constructor, `qiskit.primitives.StatevectorEstimator.run`, and `qiskit.primitives.PrimitiveJob.result`. Each source call retains its own expression and location. Return inference creates no synthetic constructor calls or duplicate call evidence. The equivalent `job = estimator.run(...)` followed by `job.result()` is supported under the assignment restrictions above; known call results can also supply parameter arguments and defaults.
+
+Return metadata is matched against resolved external targets, including import aliases, rather than short method names. Selected source bindings take precedence for callees and return types. If a parameter receiver has only candidate evidence, that evidence can flow through known return transitions, retaining its original sources; the chain remains unresolved and adds no confirmed FPs.
+
+Unknown factories, source-defined factory/method bodies and their return annotations, arbitrary attribute values, subscripts, and callable returned objects remain unsupported. The table does not describe the return values of `RandomState.rand()` or `PrimitiveJob.result()`, so methods chained beyond those values remain unresolved. All analysis remains static and neither executes target code nor imports its dependencies.
 
 ## Contributing
 
