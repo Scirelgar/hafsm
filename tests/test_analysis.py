@@ -832,7 +832,6 @@ def test_selected_class_instances_reuse_method_identity(tmp_path, style, bases):
             "qc = QC(1)\ndef use(qc=qc):\n    qc.rx(0.1, 0)",
             "qc.rx(0.1, 0)",
         ),
-        ("QC(1).rx(0.1, 0)", "QC(1).rx(0.1, 0)"),
     ],
 )
 def test_unsupported_instance_assignments_stay_unresolved(tmp_path, body, expression):

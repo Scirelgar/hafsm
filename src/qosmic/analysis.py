@@ -6,6 +6,7 @@ from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from types import MappingProxyType
 
 from qosmic._scope import discover_files, parse_files
 from qosmic.models import (
@@ -26,7 +27,17 @@ _EXTERNAL_CONSTRUCTORS = frozenset(
         "qiskit.circuit.QuantumCircuit",
         # https://quantum.cloud.ibm.com/docs/en/api/qiskit/qiskit.primitives.StatevectorEstimator
         "qiskit.primitives.StatevectorEstimator",
+        # https://numpy.org/doc/stable/reference/random/legacy.html
+        "numpy.random.RandomState",
+        # https://quantum.cloud.ibm.com/docs/en/api/qiskit/qiskit.primitives.PrimitiveJob
+        "qiskit.primitives.PrimitiveJob",
     }
+)
+# Only reviewed, unconditional return types; constructor knowledge alone says
+# nothing about the return values of its methods.
+# https://quantum.cloud.ibm.com/docs/en/api/qiskit/qiskit.primitives.StatevectorEstimator
+_EXTERNAL_RETURN_TYPES = MappingProxyType(
+    {"qiskit.primitives.StatevectorEstimator.run": "qiskit.primitives.PrimitiveJob"}
 )
 
 
@@ -571,10 +582,7 @@ class _Resolver:
             or not self._available(binding, use)
         ):
             return unknown
-        constructor = self.resolve_expression(
-            binding.scope, binding.value.func, inference=True, seen=seen
-        )
-        return self.instance_type(constructor, seen) or unknown
+        return self._call_result(binding.scope, binding.value, seen) or unknown
 
     def instance_type(
         self, constructor: _Binding, seen: frozenset = frozenset()
@@ -590,16 +598,42 @@ class _Resolver:
             return _Binding("external_instance", constructor.target)
         return None
 
-    def instance_value(self, scope: _Scope, node: ast.expr | None) -> _Binding | None:
-        """Read instance provenance for arguments/defaults without following factories."""
-        if isinstance(node, ast.Call):
-            return self.instance_type(
-                self.resolve_expression(scope, node.func, inference=True)
+    def _result_type(
+        self, scope: _Scope, target: _Binding, use: _Use, seen: frozenset
+    ) -> _Binding | None:
+        instance = self.instance_type(target, seen)
+        if instance is not None:
+            return instance
+        if target.kind == "external" and target.target in _EXTERNAL_RETURN_TYPES:
+            returned = self._import(
+                _Binding("import", _EXTERNAL_RETURN_TYPES[target.target], scope),
+                [],
+                seen,
+                replace(use, inference=True),
             )
+            return self.instance_type(returned, seen)
+        return None
+
+    def _call_result(
+        self, scope: _Scope, node: ast.Call, seen: frozenset
+    ) -> _Binding | None:
+        key = ("call_result", scope, node)
+        if key in seen:
+            return None
+        seen = seen | {key}
+        target = self.resolve_expression(scope, node.func, inference=True, seen=seen)
+        return self._result_type(scope, target, _Use(scope, node), seen)
+
+    def instance_value(
+        self, scope: _Scope, node: ast.expr | None, seen: frozenset = frozenset()
+    ) -> _Binding | None:
+        """Read instance values using known constructors and reviewed return types."""
+        if isinstance(node, ast.Call):
+            return self._call_result(scope, node, seen)
         if isinstance(node, ast.Name):
             binding = self._lookup(scope, node.id, _Use(scope, node, True))
             if binding.kind == "construction":
-                value = self._construction(binding, _Use(scope, node), frozenset())
+                value = self._construction(binding, _Use(scope, node), seen)
                 if value.kind in {"instance", "external_instance"}:
                     return value
             if binding.kind == "parameter" and self.parameters is not None:
@@ -629,8 +663,15 @@ class _Resolver:
                 "unknown", "Constructor binding is conditional or not yet defined"
             )
         if binding.kind == "construction":
+            # Checking an existing receiver's method is different from treating
+            # that receiver as a constructor/callable (no attributes).
+            value_use = (
+                replace(use, inference=False)
+                if use is not None and len(attributes) == 1
+                else use
+            )
             return self._follow(
-                self._construction(binding, use, seen), attributes, seen, use
+                self._construction(binding, value_use, seen), attributes, seen, use
             )
         if binding.kind in {"instance", "external_instance"}:
             if len(attributes) != 1:
@@ -676,6 +717,10 @@ class _Resolver:
         while isinstance(node, ast.Attribute):
             attributes.insert(0, node.attr)
             node = node.value
+        if isinstance(node, ast.Call) and len(attributes) == 1:
+            receiver = self.instance_value(scope, node, seen)
+            if receiver is not None:
+                return self._follow(receiver, attributes, seen, use)
         if not isinstance(node, ast.Name):
             return _Binding(
                 "unknown", "Dynamic call expression requires runtime information"
@@ -986,18 +1031,8 @@ class _ParameterAnalysis:
         return result
 
     def candidates(self, call: _Call) -> tuple[CallCandidate, ...]:
-        node = call.target
-        if not isinstance(node, ast.Attribute) or not isinstance(node.value, ast.Name):
-            return ()
-        binding = self.resolver._lookup(call.scope, node.value.id)
-        if binding.kind != "parameter":
-            return ()
-        state = self.state(binding.scope, binding.target)
         grouped: dict[str, tuple[str, set[str]]] = {}
-        for receiver, sources in state.candidates.items():
-            target = self.resolver._follow(
-                receiver, [node.attr], frozenset(), _Use(call.scope, call.target)
-            )
+        for target, sources in self._candidate_targets(call.scope, call.target):
             if target.kind == "external":
                 identity, name = f"external:{target.target}", target.target
             elif target.kind == "implemented":
@@ -1009,6 +1044,37 @@ class _ParameterAnalysis:
             CallCandidate(identity, name, tuple(sorted(sources)))
             for identity, (name, sources) in sorted(grouped.items())
         )
+
+    def _candidate_targets(
+        self, scope: _Scope, node: ast.expr
+    ) -> list[tuple[_Binding, set[str]]]:
+        if not isinstance(node, ast.Attribute):
+            return []
+        use = _Use(scope, node)
+        return [
+            (self.resolver._follow(receiver, [node.attr], frozenset(), use), sources)
+            for receiver, sources in self._candidate_values(scope, node.value)
+        ]
+
+    def _candidate_values(
+        self, scope: _Scope, node: ast.expr
+    ) -> list[tuple[_Binding, set[str]]]:
+        if isinstance(node, ast.Name):
+            binding = self.resolver._lookup(scope, node.id)
+            if binding.kind == "parameter":
+                return list(
+                    self.state(binding.scope, binding.target).candidates.items()
+                )
+        elif isinstance(node, ast.Call):
+            values = []
+            for target, sources in self._candidate_targets(scope, node.func):
+                receiver = self.resolver._result_type(
+                    scope, target, _Use(scope, node), frozenset()
+                )
+                if receiver is not None:
+                    values.append((receiver, sources))
+            return values
+        return []
 
 
 def analyze_functional_processes(paths: Sequence[Path]) -> AnalysisResult:
