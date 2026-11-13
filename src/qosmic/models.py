@@ -54,11 +54,23 @@ class FunctionalProcess:
 
 
 @dataclass(frozen=True)
+class CallCandidate:
+    """A possible call target that supplies no confirmed call evidence."""
+
+    identity: str
+    name: str
+    sources: tuple[
+        Literal["annotation", "default", "argument", "callback_argument"], ...
+    ]
+
+
+@dataclass(frozen=True)
 class UnresolvedCall:
     """A call whose unique target cannot be established statically."""
 
     evidence: CallEvidence
     reason: str
+    candidates: tuple[CallCandidate, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -82,8 +94,12 @@ class AnalysisResult:
 
     def to_dict(self) -> dict[str, object]:
         """Return all result fields and derived counts as JSON-compatible values."""
+        report = _record_dict(self)
+        for call in report["unresolved_calls"]:
+            if not call["candidates"]:
+                del call["candidates"]
         return {
-            **_record_dict(self),
+            **report,
             "confirmed_fp_count": self.confirmed_fp_count,
             "has_unresolved_calls": self.has_unresolved_calls,
         }

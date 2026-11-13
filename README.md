@@ -20,7 +20,7 @@ uv run qosmic fpid --help
 
 The command prints one indented JSON document to stdout. Use `--output PATH` to save UTF-8 JSON to a file instead, with no stdout output. The parent directory must exist. Existing reports are overwritten, but selected source files cannot be used as output destinations.
 
-The JSON contains `rule_id`, `selected_files` (absolute path strings), `confirmed_fp_count`, `has_unresolved_calls`, `functional_processes`, and `unresolved_calls`. Each functional process includes `identity`, `name`, `classification`, `definition`, `evidence`, and `callable_type_verified`. Definitions are location objects or `null` for external services. Evidence includes `location`, `expression`, `enclosing_scope`, and `kind` (`call` or `decorator`) for both implemented and external processes. Unresolved entries contain `evidence` and `reason` and are excluded from the FP count. Empty collections are JSON arrays.
+The JSON contains `rule_id`, `selected_files` (absolute path strings), `confirmed_fp_count`, `has_unresolved_calls`, `functional_processes`, and `unresolved_calls`. Each functional process includes `identity`, `name`, `classification`, `definition`, `evidence`, and `callable_type_verified`. Definitions are location objects or `null` for external services. Evidence includes `location`, `expression`, `enclosing_scope`, and `kind` (`call` or `decorator`) for both implemented and external processes. Unresolved entries contain `evidence` and `reason` and are excluded from the FP count. An unresolved parameter call can also contain a nonempty `candidates` array, described below. Empty collections are JSON arrays.
 
 Locations are objects containing `path`, `line`, and `column`, with one-based lines and zero-based UTF-8 byte columns. Syntax-error diagnostics retain Python's one-based positions.
 
@@ -65,7 +65,7 @@ The non-configurable rule `python-functions-and-methods-v1` distinguishes **impl
 
 Implemented callables are named function and method definitions within scope, each counted once regardless of whether it is called. External services are imported targets explicitly called or used as decorators; aliases and repeated references are grouped by target. Their callable type remains unverified, so an external constructor may be counted as a service.
 
-Excluded constructs are anonymous functions, Python built-ins, class declarations, and recognized class-construction calls. Constructor method definitions remain implemented callables. Analysis is syntactic: function bodies, parameter defaults, and conditional branches are traversed regardless of reachability, while annotations and type alias values are omitted.
+Excluded constructs are anonymous functions, Python built-ins, class declarations, and recognized class-construction calls. Constructor method definitions remain implemented callables. Analysis is syntactic: function bodies, parameter defaults, and conditional branches are traversed regardless of reachability. Annotations and type alias values are excluded from call evidence; supported parameter annotations can supply candidate receiver types without evaluation.
 
 Lambda bodies are traversed, but calls through assigned callable aliases remain unresolved, including variables directly assigned a lambda. Assignment aliases are not inferred. Direct constructor assignments can establish receivers for subsequent method calls as described below.
 
@@ -83,7 +83,7 @@ A direct assignment such as `qc = QuantumCircuit(1)` can establish the receiver 
 
 Constructor evidence comes from ordinary classes in selected files, including import aliases and re-exports, or from a small built-in catalog. Source classes must be undecorated, have no class keywords or bases other than the resolved built-in `object`, and define none of `__new__`, `__getattribute__`, or `__getattr__`. Constructor bindings must be unconditional and precede construction; bindings in enclosing scopes must precede the intervening function/class definitions. Selected imported modules are checked independently of the importing file's source positions.
 
-The external catalog contains `qiskit.QuantumCircuit` and `qiskit.circuit.QuantumCircuit`, the public import paths documented by [IBM](https://quantum.cloud.ibm.com/docs/en/api/qiskit/qiskit.circuit.QuantumCircuit). It is maintained in the analyzer and does not import Qiskit. Other imported callables, including factories and uncatalogued classes, do not establish instance types. Selected source definitions take precedence over the catalog.
+The external catalog contains `qiskit.QuantumCircuit` and `qiskit.circuit.QuantumCircuit`, the public import paths documented by [IBM](https://quantum.cloud.ibm.com/docs/en/api/qiskit/qiskit.circuit.QuantumCircuit), plus [`qiskit.primitives.StatevectorEstimator`](https://quantum.cloud.ibm.com/docs/en/api/qiskit/qiskit.primitives.StatevectorEstimator). It is maintained in the analyzer and does not import Qiskit. Other imported callables, including factories and uncatalogued classes, do not establish instance types. Selected source definitions take precedence over the catalog.
 
 ```python
 from qiskit import QuantumCircuit as QC
@@ -96,7 +96,31 @@ def build():
 
 This example identifies four FPs: `build`, `qiskit.QuantumCircuit`, `qiskit.QuantumCircuit.rx`, and `qiskit.QuantumCircuit.rz`. External identities retain the resolved import path, and all external entries keep `callable_type_verified=false`: catalog membership supplies receiver provenance without verifying each member. Source-defined methods reuse their implemented FP identities; class construction remains excluded and does not add implicit constructor-method evidence.
 
-Only immediate methods on the assigned receiver are resolved. Conditional/loop/exception initialization, assignment aliases, unpacking, chained assignments, walrus assignments, calls through the instance itself, cross-scope receivers, parameter-default inference, and methods on returned values such as `QC(1).rx(...)` remain unresolved. Runtime attribute mutation and generated wrappers retain the general static-analysis limitations above.
+Only immediate methods on the assigned receiver are resolved. Conditional/loop/exception initialization, assignment aliases, unpacking, chained assignments, walrus assignments, calls through the instance itself, cross-scope assigned receivers, and methods on returned values such as `QC(1).rx(...)` remain unresolved. Parameter arguments and defaults have the additional inference described below. Runtime attribute mutation and generated wrappers retain the general static-analysis limitations above.
+
+### Parameter Evidence
+
+Parameters of an undecorated named nested function can establish method receivers when the function has at least one supported invocation and every use is a direct call or a supported callback registration. All invocations must establish the same receiver type for that parameter. Returning, aliasing, storing, or passing the function to an unsupported API prevents confirmation. Module-level functions and class methods can have unknown external callers, so their parameter evidence remains candidate-only; the existing special handling of `self` and `cls` is unchanged.
+
+Direct calls support positional-only, positional-or-keyword, keyword-only, and default arguments. Effective values can be known constructor expressions, preceding unambiguous constructor assignments in the caller's scope, or proven parameters forwarded through acyclic calls. An omitted argument uses its default in the defining scope. An explicit override does not conflict with an unused default. Unknown or conflicting arguments, invalid argument binding, caller-side `*args`/`**kwargs`, parameter writes/deletions, and recursive dependencies keep the target unresolved. Variadic parameters themselves remain unknown. Functions and constructor bindings must satisfy the source-order and unconditional-binding checks above.
+
+Simple, dotted, and quoted class annotations can supply candidate types backed by selected ordinary classes or the constructor catalog. Annotations are never evaluated and supply no runtime call evidence. A supported annotation must agree with the actual argument type before confirmation; an annotation or default alone is insufficient. Other annotation forms, including unions and generics, are unsupported.
+
+The built-in callback model recognizes only `scipy.optimize.minimize` (including import aliases) and its documented objective invocation [`fun(x, *args)`](https://docs.scipy.org/doc/scipy/reference/generated/scipy.optimize.minimize.html). It maps an unknown first argument followed by the elements of a literal `args` tuple, or no extra arguments when `args` is omitted. `fun` and `args` can be positional or keyword arguments. The model accepts an omitted/`None` method or a literal built-in solver name; custom/dynamic methods, tuple variables, starred elements, and keyword unpacking are unsupported. Other callback roles such as `jac`, `hess`, and `callback` are not modeled. Synthetic invocations supply argument provenance without adding call evidence to the objective's FP.
+
+Unresolved parameter method calls expose any supported possible targets through frozen `CallCandidate` records, exported from `qosmic`. Each record has `identity`, `name`, and a tuple of `sources`: `annotation`, `default`, `argument`, or `callback_argument`. `UnresolvedCall.candidates` defaults to an empty tuple. JSON includes the `candidates` key only when nonempty, with entries sorted by identity and sources sorted alphabetically:
+
+```json
+"candidates": [
+  {
+    "identity": "external:qiskit.QuantumCircuit.rx",
+    "name": "qiskit.QuantumCircuit.rx",
+    "sources": ["annotation", "default"]
+  }
+]
+```
+
+Candidate metadata never adds confirmed call evidence or inventory entries. Source-defined methods may already be counted through their definitions, independently of candidate evidence. External targets retain `callable_type_verified=false`. Calls without candidate evidence retain the original JSON shape, and parameter inference does not resolve methods on returned values such as `estimator.run(...).result()`.
 
 ## Contributing
 

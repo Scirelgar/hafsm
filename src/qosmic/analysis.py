@@ -10,6 +10,7 @@ from pathlib import Path
 from qosmic._scope import discover_files, parse_files
 from qosmic.models import (
     AnalysisResult,
+    CallCandidate,
     CallEvidence,
     FunctionalProcess,
     SourceLocation,
@@ -20,7 +21,12 @@ _BUILTIN_CALLABLES = {name for name, value in vars(builtins).items() if callable
 # Reviewed constructor provenance, not a claim that external members are verified.
 # https://quantum.cloud.ibm.com/docs/en/api/qiskit/qiskit.circuit.QuantumCircuit
 _EXTERNAL_CONSTRUCTORS = frozenset(
-    {"qiskit.QuantumCircuit", "qiskit.circuit.QuantumCircuit"}
+    {
+        "qiskit.QuantumCircuit",
+        "qiskit.circuit.QuantumCircuit",
+        # https://quantum.cloud.ibm.com/docs/en/api/qiskit/qiskit.primitives.StatevectorEstimator
+        "qiskit.primitives.StatevectorEstimator",
+    }
 )
 
 
@@ -91,6 +97,8 @@ class _Collector(ast.NodeVisitor):
         self.calls: list[_Call] = []
         self.receivers: list[tuple[_Scope, str, _Scope, list[ast.expr]]] = []
         self.nodes: list[ast.AST] = []
+        self.functions: dict[str, _Scope] = {}
+        self.references: list[tuple[_Scope, ast.expr, ast.AST]] = []
 
     def visit(self, node: ast.AST) -> None:
         self.nodes.append(node)
@@ -176,9 +184,7 @@ class _Collector(ast.NodeVisitor):
         if arguments.kwarg:
             parameters.append(arguments.kwarg)
         for parameter in parameters:
-            self._bind(
-                parameter.arg, _Binding("unknown", "Parameter target is unknown")
-            )
+            self._bind(parameter.arg, _Binding("parameter", parameter.arg, self.scope))
 
     def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         self._decorators(node.decorator_list)
@@ -189,6 +195,7 @@ class _Collector(ast.NodeVisitor):
         self.processes[identity] = FunctionalProcess(
             identity, child.name, "implemented", location, (), True
         )
+        self.functions[identity] = child
         self._bind(node.name, _Binding("implemented", identity))
         enclosing = self.scope
         self.scope = child
@@ -253,10 +260,23 @@ class _Collector(ast.NodeVisitor):
                 )
 
     def visit_Name(self, node: ast.Name) -> None:
+        if isinstance(node.ctx, ast.Load):
+            self._reference(node)
         if isinstance(node.ctx, (ast.Store, ast.Del)):
             self._bind(
                 node.id, _Binding("unknown", "Assignment or deletion obscures target")
             )
+
+    def visit_Attribute(self, node: ast.Attribute) -> None:
+        if isinstance(node.ctx, ast.Load):
+            self._reference(node)
+        self.generic_visit(node)
+
+    def _reference(self, node: ast.expr) -> None:
+        parent = self.nodes[-2]
+        if isinstance(parent, ast.keyword):
+            parent = self.nodes[-3]
+        self.references.append((self.scope, node, parent))
 
     def _assignment(self, target: ast.expr, value: ast.expr | None) -> None:
         if (
@@ -356,6 +376,7 @@ class _Resolver:
 
     def __init__(self, modules: dict[Path, _Scope]) -> None:
         self.modules = modules
+        self.parameters: _ParameterAnalysis | None = None
         self.index: dict[str, list[_Scope]] = defaultdict(list)
         for path, module in modules.items():
             parts = [path.stem] if path.stem != "__init__" else []
@@ -553,6 +574,11 @@ class _Resolver:
         constructor = self.resolve_expression(
             binding.scope, binding.value.func, inference=True, seen=seen
         )
+        return self.instance_type(constructor, seen) or unknown
+
+    def instance_type(
+        self, constructor: _Binding, seen: frozenset = frozenset()
+    ) -> _Binding | None:
         if constructor.kind == "class" and self._ordinary_class(
             constructor.scope, seen
         ):
@@ -562,7 +588,23 @@ class _Resolver:
             and constructor.target in _EXTERNAL_CONSTRUCTORS
         ):
             return _Binding("external_instance", constructor.target)
-        return unknown
+        return None
+
+    def instance_value(self, scope: _Scope, node: ast.expr | None) -> _Binding | None:
+        """Read instance provenance for arguments/defaults without following factories."""
+        if isinstance(node, ast.Call):
+            return self.instance_type(
+                self.resolve_expression(scope, node.func, inference=True)
+            )
+        if isinstance(node, ast.Name):
+            binding = self._lookup(scope, node.id, _Use(scope, node, True))
+            if binding.kind == "construction":
+                value = self._construction(binding, _Use(scope, node), frozenset())
+                if value.kind in {"instance", "external_instance"}:
+                    return value
+            if binding.kind == "parameter" and self.parameters is not None:
+                return self.parameters.state(binding.scope, binding.target).receiver
+        return None
 
     def _follow(
         self,
@@ -575,6 +617,13 @@ class _Resolver:
         if key in seen:
             return _Binding("unknown", "Cyclic source binding")
         seen = seen | {key}
+        if binding.kind == "parameter":
+            if self.parameters is not None:
+                state = self.parameters.state(binding.scope, binding.target)
+                if state.receiver is not None and len(attributes) == 1:
+                    return self._follow(state.receiver, attributes, seen, use)
+                return _Binding("unknown", state.reason)
+            return _Binding("unknown", "Parameter target is unknown")
         if use is not None and use.inference and not self._available(binding, use):
             return _Binding(
                 "unknown", "Constructor binding is conditional or not yet defined"
@@ -634,6 +683,334 @@ class _Resolver:
         return self._follow(self._lookup(scope, node.id, use), attributes, seen, use)
 
 
+@dataclass(frozen=True)
+class _Invocation:
+    scope: _Scope
+    args: tuple[ast.expr | None, ...]
+    keywords: tuple[ast.keyword, ...]
+    source: str = "argument"
+
+
+@dataclass
+class _ParameterState:
+    receiver: _Binding | None = None
+    candidates: dict[_Binding, set[str]] = field(default_factory=dict)
+    reason: str = "Parameter target is unknown"
+
+
+class _ParameterAnalysis:
+    """Infer nested-function parameters from a closed set of syntactic uses."""
+
+    def __init__(
+        self,
+        resolver: _Resolver,
+        collectors: list[_Collector],
+        processes: dict[str, FunctionalProcess],
+    ) -> None:
+        self.resolver = resolver
+        self.processes = processes
+        self.functions = {
+            identity: scope
+            for collector in collectors
+            for identity, scope in collector.functions.items()
+        }
+        self.invocations: dict[_Scope, list[_Invocation]] = defaultdict(list)
+        self.unsafe: set[_Scope] = set()
+        self.states: dict[tuple[_Scope, str], _ParameterState] = {}
+        self.active: set[tuple[_Scope, str]] = set()
+        self.cyclic: set[tuple[_Scope, str]] = set()
+        for collector in collectors:
+            for scope, node, parent in collector.references:
+                target = resolver.resolve_expression(scope, node)
+                if target.kind != "implemented" or target.target not in self.functions:
+                    continue
+                function = self.functions[target.target]
+                if function.parent.kind == "class":
+                    continue  # Bound-method invocation needs a separate dispatch model.
+                if isinstance(parent, ast.Call) and parent.func is node:
+                    self.invocations[function].append(
+                        _Invocation(scope, tuple(parent.args), tuple(parent.keywords))
+                    )
+                    if (
+                        resolver.resolve_expression(scope, node, inference=True)
+                        != target
+                    ):
+                        self.unsafe.add(function)
+                else:
+                    invocation = self._minimize(scope, node, parent)
+                    if invocation is None:
+                        self.unsafe.add(function)
+                    else:
+                        self.invocations[function].append(invocation)
+                        if resolver.resolve_expression(
+                            scope, node, inference=True
+                        ) != target or isinstance(function.node, ast.AsyncFunctionDef):
+                            self.unsafe.add(function)
+
+    def _minimize(
+        self, scope: _Scope, reference: ast.expr, parent: ast.AST
+    ) -> _Invocation | None:
+        # https://docs.scipy.org/doc/scipy/reference/generated/scipy.optimize.minimize.html
+        # Only the objective fun(x, *args) is modeled, not other callback roles.
+        if not isinstance(parent, ast.Call):
+            return None
+        target = self.resolver.resolve_expression(scope, parent.func, inference=True)
+        if target != _Binding("external", "scipy.optimize.minimize"):
+            return None
+        names = (
+            "fun",
+            "x0",
+            "args",
+            "method",
+            "jac",
+            "hess",
+            "hessp",
+            "bounds",
+            "constraints",
+            "tol",
+            "callback",
+            "options",
+        )
+        if len(parent.args) > len(names) or any(
+            isinstance(arg, ast.Starred) for arg in parent.args
+        ):
+            return None
+        values = dict(zip(names, parent.args))
+        for keyword in parent.keywords:
+            if keyword.arg not in names or keyword.arg in values:
+                return None
+            values[keyword.arg] = keyword.value
+        if values.get("fun") is not reference or "x0" not in values:
+            return None
+        method = values.get("method")
+        methods = {
+            "nelder-mead",
+            "powell",
+            "cg",
+            "bfgs",
+            "newton-cg",
+            "l-bfgs-b",
+            "tnc",
+            "cobyla",
+            "cobyqa",
+            "slsqp",
+            "trust-constr",
+            "dogleg",
+            "trust-ncg",
+            "trust-exact",
+            "trust-krylov",
+        }
+        if method is not None and not (
+            isinstance(method, ast.Constant)
+            and (
+                method.value is None
+                or isinstance(method.value, str)
+                and method.value.lower() in methods
+            )
+        ):
+            return None
+        extra = values.get("args")
+        if extra is not None and (
+            not isinstance(extra, ast.Tuple)
+            or any(isinstance(item, ast.Starred) for item in extra.elts)
+        ):
+            return None
+        return _Invocation(
+            scope,
+            (None, *(extra.elts if extra is not None else ())),
+            (),
+            "callback_argument",
+        )
+
+    def _defaults(self, scope: _Scope) -> dict[str, ast.expr]:
+        args = scope.node.args
+        positional = [*args.posonlyargs, *args.args]
+        defaults = dict(
+            zip(
+                [arg.arg for arg in positional[len(positional) - len(args.defaults) :]],
+                args.defaults,
+            )
+        )
+        defaults.update(
+            (arg.arg, value)
+            for arg, value in zip(args.kwonlyargs, args.kw_defaults)
+            if value is not None
+        )
+        return defaults
+
+    def _bind(
+        self, function: _Scope, invocation: _Invocation
+    ) -> dict[str, tuple[_Scope, ast.expr | None, str]] | None:
+        signature = function.node.args
+        positional = [*signature.posonlyargs, *signature.args]
+        fixed = {arg.arg for arg in [*positional, *signature.kwonlyargs]}
+        if any(isinstance(arg, ast.Starred) for arg in invocation.args):
+            return None
+        if len(invocation.args) > len(positional) and signature.vararg is None:
+            return None
+        bound = {
+            arg.arg: (invocation.scope, value, invocation.source)
+            for arg, value in zip(positional, invocation.args)
+        }
+        positional_only = {arg.arg for arg in signature.posonlyargs}
+        seen_keywords: set[str] = set()
+        for keyword in invocation.keywords:
+            if keyword.arg is None or keyword.arg in seen_keywords:
+                return None
+            seen_keywords.add(keyword.arg)
+            if keyword.arg in positional_only or keyword.arg not in fixed:
+                if signature.kwarg is None:
+                    return None
+                continue
+            if keyword.arg in bound:
+                return None
+            bound[keyword.arg] = (invocation.scope, keyword.value, invocation.source)
+        for name, value in self._defaults(function).items():
+            bound.setdefault(name, (function.parent, value, "default"))
+        if not fixed <= bound.keys():
+            return None
+        return bound
+
+    def _annotation(self, scope: _Scope, node: ast.expr | None) -> _Binding | None:
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            try:
+                parsed = ast.parse(node.value, mode="eval").body
+            except SyntaxError, ValueError, RecursionError:
+                return None
+            for item in ast.walk(parsed):
+                ast.copy_location(item, node)
+            node = parsed
+        root = node
+        while isinstance(root, ast.Attribute):
+            root = root.value
+        if not isinstance(root, ast.Name):
+            return None
+        return self.resolver.instance_type(
+            self.resolver.resolve_expression(scope.parent, node, inference=True)
+        )
+
+    @staticmethod
+    def _type_key(receiver: _Binding) -> tuple:
+        target = receiver.target
+        if target == "qiskit.QuantumCircuit":
+            target = "qiskit.circuit.QuantumCircuit"
+        return receiver.kind, target, receiver.scope
+
+    def analyze(self) -> None:
+        for scope in self.functions.values():
+            args = scope.node.args
+            for parameter in [*args.posonlyargs, *args.args, *args.kwonlyargs]:
+                self.state(scope, parameter.arg)
+
+    def state(self, scope: _Scope, name: str) -> _ParameterState:
+        key = (scope, name)
+        if key in self.active:
+            self.cyclic.update(self.active)
+            return _ParameterState()
+        if key in self.states:
+            return self.states[key]
+        self.active.add(key)
+        try:
+            result = self._state(scope, name)
+            self.states[key] = result
+            return result
+        finally:
+            self.active.remove(key)
+
+    def _state(self, scope: _Scope, name: str) -> _ParameterState:
+        result = _ParameterState()
+        if not isinstance(scope.node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return result
+        args = scope.node.args
+        parameter = next(
+            (
+                arg
+                for arg in [*args.posonlyargs, *args.args, *args.kwonlyargs]
+                if arg.arg == name
+            ),
+            None,
+        )
+        if parameter is None:
+            return result
+
+        def add(value: _Binding | None, source: str) -> None:
+            if value is not None:
+                result.candidates.setdefault(value, set()).add(source)
+
+        annotation = self._annotation(scope, parameter.annotation)
+        add(annotation, "annotation")
+        default = self._defaults(scope).get(name)
+        if default is not None:
+            add(self.resolver.instance_value(scope.parent, default), "default")
+        actual: list[_Binding] = []
+        unknown = False
+        for invocation in self.invocations[scope]:
+            bound = self._bind(scope, invocation)
+            if bound is None:
+                unknown = True
+                continue
+            argument_scope, expression, source = bound[name]
+            value = self.resolver.instance_value(argument_scope, expression)
+            add(value, source)
+            if value is None:
+                unknown = True
+            else:
+                actual.append(value)
+        types = {self._type_key(value) for value in actual}
+        conflict = len(types) > 1 or (
+            annotation is not None
+            and bool(types)
+            and types != {self._type_key(annotation)}
+        )
+        bindings = self.resolver._bindings(scope, name)
+        closed = (
+            scope.parent.kind == "function"
+            and not scope.node.decorator_list
+            and scope not in self.unsafe
+            and bool(self.invocations[scope])
+            and len(bindings) == 1
+            and bindings[0].kind == "parameter"
+            and name not in scope.declarations
+        )
+        if (scope, name) in self.cyclic:
+            unknown = True
+        if closed and not unknown and len(types) == 1 and not conflict:
+            result.receiver = actual[0]
+        elif result.candidates:
+            if conflict:
+                result.reason = "Parameter target evidence conflicts"
+            elif unknown or self.invocations[scope] or scope in self.unsafe:
+                result.reason = "Parameter has unknown callers or arguments"
+            else:
+                result.reason = "Parameter target has only candidate evidence"
+        return result
+
+    def candidates(self, call: _Call) -> tuple[CallCandidate, ...]:
+        node = call.target
+        if not isinstance(node, ast.Attribute) or not isinstance(node.value, ast.Name):
+            return ()
+        binding = self.resolver._lookup(call.scope, node.value.id)
+        if binding.kind != "parameter":
+            return ()
+        state = self.state(binding.scope, binding.target)
+        grouped: dict[str, tuple[str, set[str]]] = {}
+        for receiver, sources in state.candidates.items():
+            target = self.resolver._follow(
+                receiver, [node.attr], frozenset(), _Use(call.scope, call.target)
+            )
+            if target.kind == "external":
+                identity, name = f"external:{target.target}", target.target
+            elif target.kind == "implemented":
+                identity, name = target.target, self.processes[target.target].name
+            else:
+                continue
+            grouped.setdefault(identity, (name, set()))[1].update(sources)
+        return tuple(
+            CallCandidate(identity, name, tuple(sorted(sources)))
+            for identity, (name, sources) in sorted(grouped.items())
+        )
+
+
 def analyze_functional_processes(paths: Sequence[Path]) -> AnalysisResult:
     """Identify named functions, methods, and explicitly called external services.
 
@@ -665,11 +1042,14 @@ def analyze_functional_processes(paths: Sequence[Path]) -> AnalysisResult:
                 for decorator in decorators
             )
             if not static_method:
-                parameter = _Binding("unknown", "Parameter target is unknown")
+                parameter = _Binding("parameter", name, scope)
                 scope.bindings[name] = [
                     _Binding("receiver", scope=enclosing) if item == parameter else item
                     for item in scope.bindings[name]
                 ]
+    parameter_analysis = _ParameterAnalysis(resolver, collectors, processes)
+    resolver.parameters = parameter_analysis
+    parameter_analysis.analyze()
     evidence: dict[str, list[CallEvidence]] = defaultdict(list)
     unresolved: list[UnresolvedCall] = []
     for collector in collectors:
@@ -693,7 +1073,11 @@ def analyze_functional_processes(paths: Sequence[Path]) -> AnalysisResult:
                     if target.kind == "unknown"
                     else "Target is not a known function or method"
                 )
-                unresolved.append(UnresolvedCall(call.evidence, reason))
+                unresolved.append(
+                    UnresolvedCall(
+                        call.evidence, reason, parameter_analysis.candidates(call)
+                    )
+                )
                 continue
             evidence[identity].append(call.evidence)
 
