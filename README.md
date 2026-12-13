@@ -1,6 +1,6 @@
-# QOSMIC
+# hafsm
 
-`qosmic` is a Python command-line interface (CLI) tool for automating the functional size measurement process for hybrid quantum-classical software systems.
+`hafsm` is a Python command-line interface (CLI) tool for automating the functional size measurement process for hybrid quantum-classical software systems.
 It is designed for use in a modern Python development environment and to accelerate research by automating certain steps of the measurement process.
 
 > [!IMPORTANT]
@@ -11,11 +11,11 @@ It is designed for use in a modern Python development environment and to acceler
 Use `fpid` with one or more paths to Python files or directories. The paths together define the selected scope; at least one path is required.
 
 ```shell
-uv run qosmic fpid application/
-uv run qosmic fpid src/app.py scripts/
-uv run qosmic fpid "path with spaces/app.py"
-uv run qosmic fpid application/ --output analysis.json
-uv run qosmic fpid --help
+uv run hafsm fpid application/
+uv run hafsm fpid src/app.py scripts/
+uv run hafsm fpid "path with spaces/app.py"
+uv run hafsm fpid application/ --output analysis.json
+uv run hafsm fpid --help
 ```
 
 The command prints one indented JSON document to stdout. Use `--output PATH` to save UTF-8 JSON to a file instead, with no stdout output. The parent directory must exist. Existing reports are overwritten, but selected source files cannot be used as output destinations.
@@ -35,7 +35,7 @@ The analysis uses only the Python abstract syntax tree (`ast`): it does not exec
 # Example: Identifying functional processes in a Python project
 from pathlib import Path
 
-from qosmic import AnalysisError, analyze_functional_processes
+from hafsm import AnalysisError, analyze_functional_processes
 
 try:
     result = analyze_functional_processes([
@@ -108,7 +108,7 @@ Simple, dotted, and quoted class annotations can supply candidate types backed b
 
 The built-in callback model recognizes only `scipy.optimize.minimize` (including import aliases) and its documented objective invocation [`fun(x, *args)`](https://docs.scipy.org/doc/scipy/reference/generated/scipy.optimize.minimize.html). It maps an unknown first argument followed by the elements of a literal `args` tuple, or no extra arguments when `args` is omitted. `fun` and `args` can be positional or keyword arguments. The model accepts an omitted/`None` method or a literal built-in solver name; custom/dynamic methods, tuple variables, starred elements, and keyword unpacking are unsupported. Other callback roles such as `jac`, `hess`, and `callback` are not modeled. Synthetic invocations supply argument provenance without adding call evidence to the objective's FP.
 
-Unresolved parameter method calls expose any supported possible targets through frozen `CallCandidate` records, exported from `qosmic`. Each record has `identity`, `name`, and a tuple of `sources`: `annotation`, `default`, `argument`, or `callback_argument`. `UnresolvedCall.candidates` defaults to an empty tuple. JSON includes the `candidates` key only when nonempty, with entries sorted by identity and sources sorted alphabetically:
+Unresolved parameter method calls expose any supported possible targets through frozen `CallCandidate` records, exported from `hafsm`. Each record has `identity`, `name`, and a tuple of `sources`: `annotation`, `default`, `argument`, or `callback_argument`. `UnresolvedCall.candidates` defaults to an empty tuple. JSON includes the `candidates` key only when nonempty, with entries sorted by identity and sources sorted alphabetically:
 
 ```json
 "candidates": [

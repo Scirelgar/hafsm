@@ -6,7 +6,7 @@ import tokenize
 from collections.abc import Sequence
 from pathlib import Path
 
-from qosmic.models import AnalysisError, AnalysisIssue
+from hafsm.models import AnalysisError, AnalysisIssue
 
 _EXCLUDED_DIRECTORIES = {"venv", "env", "ENV", "__pycache__", "build", "dist"}
 

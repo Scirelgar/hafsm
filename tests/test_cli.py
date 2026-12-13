@@ -6,8 +6,8 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from qosmic import FP_RULE_ID, analyze_functional_processes
-from qosmic.cli import app
+from hafsm import FP_RULE_ID, analyze_functional_processes
+from hafsm.cli import app
 
 runner = CliRunner()
 

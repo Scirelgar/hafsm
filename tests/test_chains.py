@@ -7,8 +7,8 @@ from types import MappingProxyType
 import pytest
 from typer.testing import CliRunner
 
-from qosmic import analyze_functional_processes
-from qosmic.cli import app
+from hafsm import analyze_functional_processes
+from hafsm.cli import app
 
 IMPORTS = (
     "from qiskit.primitives import StatevectorEstimator as Estimator\n"
@@ -262,7 +262,7 @@ def test_selected_source_overrides_constructor_catalog(tmp_path):
 
 
 def test_return_type_lookup_respects_selected_type_definitions(tmp_path, monkeypatch):
-    from qosmic import analysis
+    from hafsm import analysis
 
     monkeypatch.setattr(
         analysis,
@@ -284,7 +284,7 @@ def test_return_type_lookup_respects_selected_type_definitions(tmp_path, monkeyp
 
 
 def test_repeated_return_transition_is_not_a_false_cycle(tmp_path, monkeypatch):
-    from qosmic import analysis
+    from hafsm import analysis
 
     monkeypatch.setattr(
         analysis,
@@ -304,7 +304,7 @@ def test_repeated_return_transition_is_not_a_false_cycle(tmp_path, monkeypatch):
 
 
 def test_cli_chain_report_and_return_table_immutability(tmp_path):
-    from qosmic import analysis
+    from hafsm import analysis
 
     result = analyze(
         tmp_path, IMPORTS + "RandomState(156).rand(2)\nEstimator().run([]).result()\n"

@@ -8,8 +8,8 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
 
-from qosmic._scope import discover_files, parse_files
-from qosmic.models import (
+from hafsm._scope import discover_files, parse_files
+from hafsm.models import (
     AnalysisResult,
     CallCandidate,
     CallEvidence,

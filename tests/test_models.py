@@ -2,7 +2,7 @@
 
 import json
 
-from qosmic import FP_RULE_ID, AnalysisResult, analyze_functional_processes
+from hafsm import FP_RULE_ID, AnalysisResult, analyze_functional_processes
 
 
 def test_complete_result_serialization(tmp_path):

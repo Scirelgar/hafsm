@@ -1,7 +1,7 @@
-"""Qosmic - CLI tool to automate functional size measurement process for hybrid quantum-classical software systems."""
+"""hafsm - CLI tool to automate functional size measurement process for hybrid quantum-classical software systems."""
 
-from qosmic.analysis import analyze_functional_processes
-from qosmic.models import (
+from hafsm.analysis import analyze_functional_processes
+from hafsm.models import (
     FP_RULE_ID,
     AnalysisError,
     AnalysisIssue,

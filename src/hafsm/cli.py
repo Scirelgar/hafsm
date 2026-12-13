@@ -1,4 +1,4 @@
-"""Command-line interface for qosmic."""
+"""Command-line interface for hafsm."""
 
 import json
 from pathlib import Path
@@ -6,7 +6,7 @@ from typing import Annotated
 
 import typer
 
-from qosmic import AnalysisError, AnalysisIssue, analyze_functional_processes
+from hafsm import AnalysisError, AnalysisIssue, analyze_functional_processes
 
 app = typer.Typer(no_args_is_help=True)
 

@@ -7,8 +7,8 @@ from textwrap import dedent, indent
 import pytest
 from typer.testing import CliRunner
 
-from qosmic import CallCandidate, analyze_functional_processes
-from qosmic.cli import app
+from hafsm import CallCandidate, analyze_functional_processes
+from hafsm.cli import app
 
 IMPORTS = (
     "from qiskit import QuantumCircuit as QC\n"

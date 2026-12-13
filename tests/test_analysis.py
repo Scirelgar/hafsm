@@ -6,7 +6,7 @@ from textwrap import dedent
 
 import pytest
 
-from qosmic import AnalysisError, FP_RULE_ID, analyze_functional_processes
+from hafsm import AnalysisError, FP_RULE_ID, analyze_functional_processes
 
 
 def write_source(root: Path, name: str, source: str) -> Path:
@@ -414,7 +414,7 @@ def test_unreadable_source_returns_structured_error(tmp_path, monkeypatch):
     def deny_read(*args, **kwargs):
         raise PermissionError("read denied")
 
-    monkeypatch.setattr("qosmic._scope.tokenize.open", deny_read)
+    monkeypatch.setattr("hafsm._scope.tokenize.open", deny_read)
     with pytest.raises(AnalysisError) as caught:
         analyze_functional_processes([path])
     (issue,) = caught.value.issues
