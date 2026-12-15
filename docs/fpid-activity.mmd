@@ -1,0 +1,39 @@
+---
+title: Activity diagram for functional process identification
+---
+flowchart LR
+    subgraph Input["Select and parse source files"]
+        direction TB
+        Start(["hafsm fpid PATH... [--output FILE]"]) --> Args{"Typer argument handling"}
+        Args -->|--help| Help["Display help"] --> HelpExit(["Exit 0"])
+        Args -->|Analyze| Scope["Discover and deduplicate selected Python files"]
+        Scope --> Parse["Read and parse files into ASTs"]
+        Parse --> Ready{"Discovery and parsing successful?"}
+        Ready -->|No| AnalysisError["Report analysis issues as JSON on stderr"] --> AnalysisExit(["Exit 1"])
+        Ready -->|Yes| Parsed["Collect parsed files into one scope"]
+    end
+
+    subgraph Analysis["Identify functional processes"]
+        direction TB
+        Collect["Collect definitions, lexical bindings, calls, and decorator references"]
+        Collect --> Resolve["Resolve call and decorator targets statically"]
+        Resolve -.-> Details["See mapping-rules.mmd for target resolution"]
+        Resolve --> Assemble["Group confirmed processes and list unresolved calls separately"]
+        Assemble --> Serialize["Serialize the result to JSON"]
+    end
+
+    subgraph Report["Deliver the report"]
+        direction TB
+        Output{"Was --output supplied?"}
+        Output -->|No| Stdout["Print JSON to stdout"] --> Success(["Exit 0"])
+        Output -->|Yes| Write["Protect selected source files and write UTF-8 JSON"]
+        Write --> Written{"Report written?"}
+        Written -->|Yes| Success
+        Written -->|No| OutputError["Report output_error as JSON on stderr"] --> OutputExit(["Exit 1"])
+    end
+
+    Input -->|Parsed files| Analysis
+    Analysis -->|JSON| Report
+
+    classDef reference stroke-dasharray: 5 3
+    class Details reference

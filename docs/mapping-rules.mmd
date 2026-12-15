@@ -1,0 +1,45 @@
+---
+title: Functional process mapping in hafsm
+---
+flowchart TB
+    subgraph Scope["_scope.py"]
+        
+        Parse["discover_files and parse_files<br/>Build ASTs for the selected scope"]
+    end
+
+    subgraph Analyzer["analysis.py"]
+        direction LR
+        Collector["_Collector<br/>Record named functions and methods,<br/>lexical bindings, and call evidence"]
+        Resolver["_Resolver<br/>Resolve calls and decorators through<br/>lexical bindings and imports"]
+        Parameters["_ParameterAnalysis<br/>Infer parameter receivers and<br/>track possible targets"]
+        TypeKnowledge["Hardcoded constructor catalog<br/>and external return-type table"]
+        Callback["Hardcoded scipy.optimize.minimize<br/>objective callback model"]
+        Assemble["analyze_functional_processes<br/>Group evidence by target identity<br/>Skip built-ins and calls resolved to classes"]
+
+        Collector -->|Lexical scopes and bindings| Resolver
+        Collector -->|Function definitions and uses| Parameters
+        Collector -->|Implemented processes and pending evidence| Assemble
+        TypeKnowledge -->|Receiver and result types| Resolver
+        Callback -->|Objective argument mapping| Parameters
+        Resolver <-->|Resolve argument values and infer receivers| Parameters
+        Resolver -->|Resolved or unknown targets| Assemble
+        Parameters -->|Candidates for unresolved calls| Assemble
+    end
+
+    subgraph Models["models.py"]
+        direction LR
+        Rule["FP_RULE_ID<br/>python-functions-and-methods-v1"]
+        Result["AnalysisResult"]
+        Process["FunctionalProcess<br/>Count each named definition or distinct external target once<br/>External callable types remain unverified"]
+        Evidence["CallEvidence<br/>Source location, expression, scope, and kind"]
+        Unresolved["UnresolvedCall<br/>Reason, evidence, and optional CallCandidate records"]
+
+        Rule -->|Default rule_id| Result
+        Result -->|Confirmed inventory| Process
+        Result -->|Unresolved references| Unresolved
+        Process -->|Attached references| Evidence
+        Unresolved -->|Unresolved reference| Evidence
+    end
+
+    Scope -->|Selected sources and ASTs| Analyzer
+    Analyzer -->|Inventory and unresolved calls| Models
