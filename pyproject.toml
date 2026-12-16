@@ -21,6 +21,7 @@ where = ["src"]
 
 [dependency-groups]
 dev = ["pytest>=9.0.3", "ruff>=0.15.13"]
+demo = ["qiskit>=2", "pennylane>=0.45"]
 
 [tool.pytest]
 pythonpath = ["src"]
